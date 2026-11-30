@@ -741,7 +741,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("u  Ctrl+R", "Undo / redo"),
     ("", ""),
     ("", "Model"),
-    ("p  P", "Ask the model to resolve the conflict · P adds a note"),
+    ("Alt+M", "Ask the model to resolve the conflict · with Shift: add a note"),
     ("Enter Esc", "Keep / refuse its proposal · e why · Tab another idea"),
     ("", ""),
     ("", "Other"),

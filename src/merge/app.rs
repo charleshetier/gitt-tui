@@ -310,7 +310,7 @@ pub enum Action {
     PromptSubmit,
     PromptCancel,
     Click(Position),
-    /// `p` / `P` : demander une proposition au modèle, avec une consigne de plus.
+    /// `Alt+M` : demander une proposition au modèle ; avec `Maj`, une consigne de plus.
     Propose { note: bool },
     /// `Entrée` : garder la proposition à l'examen.
     Accept,
@@ -943,14 +943,14 @@ impl App {
     }
 
     /// `/` : ouvre la saisie d'une recherche dans le résultat.
-    /// `P` : une consigne de plus pour le modèle, avant de demander.
+    /// `Alt+Maj+M` : une consigne de plus pour le modèle, avant de demander.
     fn open_note(&mut self) {
         self.leave_insert();
         self.asking = Asking::Note;
         self.prompt = Some(String::new());
     }
 
-    /// `p` : demande au modèle une résolution du conflit sous le curseur. La
+    /// `Alt+M` : demande au modèle une résolution du conflit sous le curseur. La
     /// demande part dans un fil : la fusion reste utilisable pendant ce temps.
     fn propose(&mut self, note: Option<String>) {
         if self.pending.is_some() {
@@ -978,7 +978,7 @@ impl App {
         let seg = sheet.pos().seg;
         let segment: &Segment = sheet.doc.segs.get(seg)?;
         if segment.kind != Kind::Conflict {
-            self.flash.set("No conflict under the cursor: p asks about a conflict");
+            self.flash.set("No conflict under the cursor: Alt+M asks about a conflict");
             return None;
         }
         // Le bloc dans ses trois versions, et le résultat autour de lui.

@@ -65,6 +65,10 @@ fn key(app: &mut App, code: KeyCode) {
     }
 }
 
+fn alt(app: &mut App, c: char) {
+    assert!(app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)), "Alt+{c} doit agir");
+}
+
 fn ctrl(app: &mut App, c: char) {
     if let Some(action) = on_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)) {
         app.apply(action);
@@ -720,28 +724,28 @@ fn an_accepted_proposal_is_an_edit_like_any_other() {
     assert_eq!(text(&app), before);
 }
 
-/// `p` ne demande rien sans modèle configuré, ni hors d'un conflit : il le dit.
+/// `Alt+M` ne demande rien sans modèle configuré, ni hors d'un conflit : il le dit.
 #[test]
 fn asking_without_a_model_says_so() {
     let dir = make_conflict("no-model", &[]);
     let mut app = open(&dir);
-    press(&mut app, "p");
+    alt(&mut app, 'm');
     let shown = screen(&mut app, 120, 16);
     assert!(shown.contains("no model configured"), "{shown}");
     assert!(app.pending.is_none(), "rien n'est lancé pour rien");
     // Sur un changement d'un seul côté, il n'y a pas de conflit à régler.
     press(&mut app, "}");
-    press(&mut app, "p");
+    alt(&mut app, 'm');
     let shown = screen(&mut app, 120, 16);
     assert!(shown.contains("No conflict under the cursor"), "{shown}");
 }
 
-/// `P` écrit une consigne de plus avant de demander.
+/// `Alt+Maj+M` écrit une consigne de plus avant de demander.
 #[test]
 fn a_note_can_be_added_to_the_ask() {
     let dir = make_conflict("note", &[]);
     let mut app = open(&dir);
-    press(&mut app, "P");
+    alt(&mut app, 'M');
     press(&mut app, "garde leur refonte");
     let shown = screen(&mut app, 120, 16);
     assert!(shown.contains("note for the model:") && shown.contains("garde leur refonte"), "{shown}");

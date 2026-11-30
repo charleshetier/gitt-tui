@@ -2,7 +2,7 @@
 //! action de l'application. En mode insertion, les touches s'écrivent.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
 use crate::kit::Tool;
@@ -87,8 +87,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("delete-char", "x"),
     ("delete-line", "d"),
     ("undo", "u"),
-    ("propose", "p"),
-    ("propose-with-a-note", "P"),
+    ("propose", "alt+m"),
+    ("propose-with-a-note", "alt+M"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -159,6 +159,14 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         Read::Wait => return Some(Action::Redraw),
         Read::Pass => {}
     }
+    // La demande au modèle tient sous Alt, dans les deux modes : elle prolonge
+    // le `m` de la fusion mot à mot sans prendre une touche à l'éditeur.
+    if let KeyCode::Char(letter) = key.code
+        && letter.eq_ignore_ascii_case(&'m')
+        && key.modifiers.contains(KeyModifiers::ALT)
+    {
+        return Some(Action::Propose { note: letter.is_uppercase() });
+    }
     // D'une ligne à l'autre, dans les deux modes.
     let moved = match key.code {
         KeyCode::Up => Some(Action::Move(-1)),
@@ -197,8 +205,6 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('z') => Action::Wrap,
         KeyCode::Char('y') => Action::Copy,
         KeyCode::Char('/') => Action::Find,
-        KeyCode::Char('p') => Action::Propose { note: false },
-        KeyCode::Char('P') => Action::Propose { note: true },
         _ => return None,
     })
 }

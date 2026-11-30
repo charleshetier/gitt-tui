@@ -76,7 +76,7 @@ The result is edited as in vi, with the cursor of the terminal: a block over the
 
 ### Asking a model
 
-`p` asks a model to resolve the conflict under the cursor. It answers with lines, and with the reasons for them; nothing is decided until you say so.
+`Alt+M` asks a model to resolve the conflict under the cursor — the `m` of the word-to-word merge, with a brain behind it. It answers with lines, and with the reasons for them; nothing is decided until you say so.
 
 The model does not merely read the block. It is given the three versions, the lines around them, and the commits of each side on that file — then it reads the repository itself, with five read-only tools: `git_log` and `git_show` for the intent behind a change, `git_diff` for a whole side, `read_file` for the code as it stands, and `grep` for where something went. That last one is the point of the exercise: when a side moved or renamed the code the other side changed, the resolution is not in the block, and a model that cannot look around will quietly drop one side's work. It has no tool that writes.
 
@@ -86,11 +86,13 @@ While it works, the status bar says what it is reading and for how long; `Esc` g
 - `Esc` refuses it: the result goes back to what it was, and `u` brings the proposal back if you change your mind.
 - `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere, a file the change should follow — and what it read to say so.
 - `Tab` cycles through its other ideas, when the choice depends on something only you know. Each one lands in the result in turn, so you compare the code, not the description.
-- `P` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
+- `Alt+Shift+M` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
 
 The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays usable: move, read, settle another conflict.
 
-What leaves your machine: the block in its three versions, the lines around it, the commit subjects of that file, and whatever the model then asks to read. A local server (LM Studio, Ollama) keeps all of it on the machine; a hosted provider does not. There is no model configured until you write one in `providers.json`, and `p` says so rather than guessing one.
+What leaves your machine: the block in its three versions, the lines around it, the commit subjects of that file, and whatever the model then asks to read. A local server (LM Studio, Ollama) keeps all of it on the machine; a hosted provider does not. There is no model configured until you write one in `providers.json`, and `Alt+M` says so rather than guessing one.
+
+A terminal sends `Alt+M` as an escape sequence, which every terminal of Linux and Windows does; on macOS, Terminal.app needs *Use Option as Meta key*, or another key in `keys.json` — `"gitmerge": { "propose": "!", "propose-with-a-note": "alt+!" }` works without rebuilding anything.
 
 The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this.
 

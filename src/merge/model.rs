@@ -245,6 +245,42 @@ pub fn split_lines(text: &str) -> (Vec<String>, bool, bool) {
     (lines, crlf, newline)
 }
 
+/// Ce qu'une colonne d'un bloc a changé par rapport à la base : la couleur peut
+/// ainsi ne marquer que ce qui diffère, et non le bloc entier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Touched {
+    /// Pour chacune de ses lignes : vrai si elle diffère de la base.
+    pub lines: Vec<bool>,
+    /// Ligne de la base qu'elle remplace, quand elle en remplace une : de quoi
+    /// comparer les deux mot à mot.
+    pub facing: Vec<Option<usize>>,
+}
+
+/// Mots de `b` qui diffèrent de `a`, en rangs de caractères dans `b`. Là où `b`
+/// a seulement perdu des mots, c'est le caractère qui suit le retrait qui est
+/// marqué : il n'y a rien d'autre à montrer du trou.
+pub fn word_marks(a: &str, b: &str) -> Vec<Range<usize>> {
+    let (a, b) = (words(a), words(b));
+    // Rang du premier caractère de chaque mot de `b`, puis la fin du texte.
+    let mut starts = Vec::with_capacity(b.len() + 1);
+    let mut at = 0;
+    for word in &b {
+        starts.push(at);
+        at += word.chars().count();
+    }
+    starts.push(at);
+    let end = at;
+    changes(&a, &b)
+        .into_iter()
+        .map(|(_, in_b)| match (starts[in_b.start], starts[in_b.end]) {
+            (from, to) if from < to => from..to,
+            (from, _) if from < end => from..from + 1,
+            _ => end.saturating_sub(1)..end,
+        })
+        .filter(|span| span.start < span.end)
+        .collect()
+}
+
 /// État du résultat à un instant : de quoi y revenir. Les segments intacts sont
 /// partagés d'un état à l'autre.
 pub type Snapshot = Vec<Rc<Segment>>;
@@ -416,6 +452,48 @@ impl Doc {
         (segment.left_state, segment.right_state) = (State::Applied, State::Applied);
         self.prune();
         true
+    }
+
+    /// Lignes d'une colonne d'un bloc : les nôtres, celles qui arrivent, ou le résultat.
+    pub fn column(&self, seg: usize, side: Option<Side>) -> &[String] {
+        let Some(segment) = self.segs.get(seg) else { return &[] };
+        match side {
+            Some(Side::Left) => &self.ours[segment.left.clone()],
+            Some(Side::Right) => &self.theirs[segment.right.clone()],
+            None => &segment.lines,
+        }
+    }
+
+    /// Ce qu'une colonne d'un bloc a changé par rapport à la base. Tant que le
+    /// résultat porte encore la base, ce sont les lignes de la base qu'un côté
+    /// au moins a touchées : c'est là que les deux s'opposent.
+    pub fn touched(&self, seg: usize, side: Option<Side>) -> Touched {
+        let Some(segment) = self.segs.get(seg) else { return Touched::default() };
+        let lines = self.column(seg, side);
+        let mut out = Touched { lines: vec![false; lines.len()], facing: vec![None; lines.len()] };
+        // Un passage commun n'a pas de base à lui : il n'a rien changé.
+        if segment.kind == Kind::Equal {
+            return out;
+        }
+        if side.is_none() && segment.lines == segment.base {
+            for side in [Side::Left, Side::Right] {
+                for (in_base, _) in changes(&segment.base, self.column(seg, Some(side))) {
+                    for line in in_base {
+                        if let Some(mark) = out.lines.get_mut(line) {
+                            *mark = true;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        for (in_base, in_side) in changes(&segment.base, lines) {
+            for (rank, line) in in_side.enumerate() {
+                out.lines[line] = true;
+                out.facing[line] = in_base.clone().nth(rank);
+            }
+        }
+        out
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1166,6 +1244,41 @@ mod tests {
         assert_eq!(doc.unresolved(), 1);
         // Hors d'un conflit, il n'y a rien à faire.
         assert!(!doc.merge_simple(0));
+    }
+
+    #[test]
+    fn what_each_side_touched_in_a_conflict() {
+        // Deux changements voisins font un bloc de deux lignes, dont chaque côté
+        // n'en a touché qu'une : c'est ce que la couleur doit montrer.
+        let base = "one\ntwo\nthree\nfour\n";
+        let mut doc = Doc::new(base, "one\nTWO\nthree\nfour\n", "one\ntwo\nTHREE\nfour\n");
+        assert_eq!(kinds(&doc), [Kind::Equal, Kind::Conflict, Kind::Equal]);
+        let left = doc.touched(1, Some(Side::Left));
+        let right = doc.touched(1, Some(Side::Right));
+        // Le bloc couvre deux lignes, mais chaque côté n'en a touché qu'une.
+        assert_eq!(left.lines, [true, false]);
+        assert_eq!(right.lines, [false, true]);
+        assert_eq!((left.facing, right.facing), (vec![Some(0), None], vec![None, Some(1)]));
+        // Tant qu'il attend, le résultat porte la base : ses lignes en jeu sont celles des côtés.
+        assert_eq!(doc.touched(1, None).lines, [true, true]);
+        // Un côté pris, le résultat se compare à la base comme les autres.
+        assert!(doc.take(1, Side::Left));
+        assert_eq!(doc.touched(1, None).lines, [true, false]);
+        // Hors d'un bloc, rien n'a changé.
+        assert_eq!(doc.touched(0, Some(Side::Left)).lines, [false]);
+    }
+
+    #[test]
+    fn words_that_differ_within_a_line() {
+        assert_eq!(word_marks("let a = f(x);", "let b = f(x);"), vec![4..5]);
+        assert_eq!(word_marks("foo(a, b)", "bar(a, b, c)"), [0..3, 8..11]);
+        assert!(word_marks("same", "same").is_empty());
+        // Un mot ôté : le caractère qui suit le trou porte la marque.
+        assert_eq!(word_marks("a . b", "a. b"), vec![1..2]);
+        assert_eq!(word_marks("a b", "a"), vec![0..1]);
+        assert!(word_marks("a", "").is_empty());
+        // Les rangs sont ceux des caractères, accents compris.
+        assert_eq!(word_marks("été chaud", "été froid"), vec![4..9]);
     }
 
     #[test]

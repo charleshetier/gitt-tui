@@ -75,7 +75,9 @@ Usage: gitmerge [OPTIONS] [PATH]
   -h, --help   show this help
 
 Three columns: ours on the left, theirs on the right, the result in the middle.
-The changes of one side only are already in the result; a conflict waits. A
+The changes of one side only are already in the result; a conflict waits. In a
+conflict, the colour marks the lines and the words each side changed, not the
+whole block. A
 conflict whose two sides changed different words of the same lines is shown in
 ocre: m merges it word to word, M does so for the whole file.
 

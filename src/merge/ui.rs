@@ -14,7 +14,7 @@ use crate::kit::paint::{
 };
 use crate::kit::syntax::Tint;
 use crate::merge::app::{App, Confirm, FileState, HitMap, SCROLL_MARGIN, Sheet};
-use crate::merge::model::{Kind, Row, Segment, Side, State};
+use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
 const IGNORED_BG: Color = Color::Indexed(238);
@@ -194,22 +194,31 @@ enum Column {
     Result,
 }
 
-/// Fond d'un bloc dans une colonne : rouge tant que le conflit attend, ocre s'il
-/// se fusionne mot à mot, vert pour ce qui est pris, gris pour ce qui est écarté.
-fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool) -> Option<Color> {
-    let (tones, pending) = (palette.tones, if simple { palette.simple } else { palette.tones.del });
+/// Fond d'une ligne dans une colonne, et fond des mots qui y diffèrent : rouge
+/// tant que le conflit attend, ocre s'il se fusionne mot à mot, vert pour ce qui
+/// est pris, gris pour ce qui est écarté. Dans un conflit, une ligne que cette
+/// colonne n'a pas changée reste sans fond : la couleur ne marque que ce qui
+/// diffère de la base, et non le bloc entier.
+fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool, touched: bool) -> Option<(Color, Color)> {
+    let tones = palette.tones;
+    let pending = if simple { (palette.simple, tones.del_mark) } else { (tones.del, tones.del_mark) };
+    if seg.kind == Kind::Conflict && !touched {
+        return None;
+    }
     match column {
         Column::Side(side) => seg.changed(side).then(|| match seg.state(side) {
             State::Pending => pending,
-            State::Applied => tones.add,
-            State::Ignored => IGNORED_BG,
+            State::Applied => (tones.add, tones.add_mark),
+            State::Ignored => (IGNORED_BG, IGNORED_BG),
         }),
         Column::Result => match seg.kind {
             Kind::Equal => None,
-            Kind::Manual => Some(palette.manual),
+            Kind::Manual => Some((palette.manual, palette.manual)),
             _ if seg.pending() => Some(pending),
-            _ if [Side::Left, Side::Right].iter().any(|&side| seg.changed(side) && seg.state(side) == State::Applied) => Some(tones.add),
-            _ => Some(IGNORED_BG),
+            _ if [Side::Left, Side::Right].iter().any(|&side| seg.changed(side) && seg.state(side) == State::Applied) => {
+                Some((tones.add, tones.add_mark))
+            }
+            _ => Some((IGNORED_BG, IGNORED_BG)),
         },
     }
 }
@@ -224,14 +233,23 @@ fn parts(len: usize, room: usize) -> usize {
 type Content<'a> = Option<(usize, &'a str, &'a [Tint])>;
 
 /// Dessine une rangée d'une colonne, de `x0` à `end`, le code commençant en `code_x`.
-fn draw_cell(buf: &mut Buffer, (x0, code_x, end): (u16, u16, u16), y: u16, content: Content, bg: Option<Color>, (skip, part): (usize, usize)) {
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(
+    buf: &mut Buffer,
+    (x0, code_x, end): (u16, u16, u16),
+    y: u16,
+    content: Content,
+    bg: Option<(Color, Color)>,
+    marks: &[std::ops::Range<usize>],
+    (skip, part): (usize, usize),
+) {
     let area = Rect::new(x0, y, end - x0, 1);
     let Some((number, text, tints)) = content else {
         // Rien en face dans cette colonne.
         buf.set_style(area, Style::new().bg(VOID_BG));
         return;
     };
-    if let Some(bg) = bg {
+    if let Some((bg, _)) = bg {
         buf.set_style(area, Style::new().bg(bg));
     }
     if part == 0 {
@@ -241,7 +259,7 @@ fn draw_cell(buf: &mut Buffer, (x0, code_x, end): (u16, u16, u16), y: u16, conte
         // Une autre colonne est plus longue : il ne reste ici que le fond.
         return;
     }
-    put_tinted(buf, (code_x, y, end), text, tints, skip, (&[], Color::Reset));
+    put_tinted(buf, (code_x, y, end), text, tints, skip, (marks, bg.map_or(Color::Reset, |(_, mark)| mark)));
 }
 
 /// Dessine le document ; renvoie, pour chaque ligne du corps, la rangée montrée
@@ -319,15 +337,18 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
     sheet.tints[2].extend(right_upto, sheet.doc.theirs.iter().skip(from).map(String::as_str));
 
     let doc = &sheet.doc;
-    // Les conflits visibles qui se fusionnent mot à mot : leur fond les distingue.
-    // Un seul essai par bloc, et seulement pour ceux qu'on montre.
-    let mut simple: Vec<usize> = Vec::new();
+    // Ce que chaque colonne d'un conflit visible a changé par rapport à la base,
+    // et s'il se fusionne mot à mot. Un seul calcul par bloc, et seulement pour
+    // ceux qu'on montre.
+    let mut studied: Vec<(usize, bool, [Touched; 3])> = Vec::new();
     let mut tried = None;
     for row in &shown {
         if tried != Some(row.seg) {
             tried = Some(row.seg);
-            if doc.segs[row.seg].pending() && doc.simple(row.seg).is_some() {
-                simple.push(row.seg);
+            if doc.segs[row.seg].kind == Kind::Conflict {
+                let simple = doc.segs[row.seg].pending() && doc.simple(row.seg).is_some();
+                let columns = [Some(Side::Left), None, Some(Side::Right)].map(|side| doc.touched(row.seg, side));
+                studied.push((row.seg, simple, columns));
             }
         }
     }
@@ -349,7 +370,21 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         let on_cursor = row.row == sheet.row;
         // Le bloc où se trouve le curseur ressort : c'est lui que les touches règlent.
         let bar = if row.seg == current_seg && seg.kind != Kind::Equal { Style::new().fg(ACCENT) } else { dim };
-        let easy = simple.contains(&row.seg);
+        let studied = studied.iter().find(|(seg, ..)| *seg == row.seg);
+        let easy = studied.is_some_and(|(_, simple, _)| *simple);
+        // Ce que cette rangée a changé dans chaque colonne, et la ligne de la
+        // base qu'elle remplace : de quoi n'en teinter que les mots qui diffèrent.
+        let touched = |column: usize| -> (bool, &[String], Option<usize>) {
+            let Some((_, _, columns)) = studied else { return (true, &[], None) };
+            let known = &columns[column];
+            (known.lines.get(row.line).copied().unwrap_or(false), &seg.base, known.facing.get(row.line).copied().flatten())
+        };
+        let marks = |column: usize, text: &str| -> Vec<std::ops::Range<usize>> {
+            match touched(column) {
+                (true, base, Some(line)) => word_marks(&edit::shown(&base[line]), text),
+                _ => Vec::new(),
+            }
+        };
         for part in 0..row_height(row) {
             if y >= bottom {
                 break;
@@ -359,17 +394,21 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 Some((line? + 1, text.clone()?, sheet.tints[tints].get(line?).to_vec()))
             };
             let side = |buf: &mut Buffer, at: (u16, u16, u16), content: Option<(usize, String, Vec<Tint>)>, column: Column, skip: usize| {
+                let at_column = if column == Column::Side(Side::Left) { 0 } else { 2 };
+                let marks = content.as_ref().map(|(_, text, _)| marks(at_column, text)).unwrap_or_default();
                 let content = content.as_ref().map(|(number, text, tints)| (*number, text.as_str(), tints.as_slice()));
-                draw_cell(buf, at, y, content, tone(seg, column, palette, easy), (skip, part));
+                let bg = tone(seg, column, palette, easy, touched(at_column).0);
+                draw_cell(buf, at, y, content, bg, &marks, (skip, part));
             };
             side(buf, (cols.left.0, left_x, cols.left.1), content(left, &left_text, 0), Column::Side(Side::Left), skip(left_room));
             side(buf, (cols.right.0, right_x, cols.right.1), content(right, &right_text, 2), Column::Side(Side::Right), skip(right_room));
             let mid = (mid_x, y, cols.mid.1);
-            let mid_bg = tone(seg, Column::Result, palette, easy).or(on_cursor.then_some(SEL_BG));
+            let mid_marks = mid_text.as_deref().map(|text| marks(1, text)).unwrap_or_default();
+            let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0).or(on_cursor.then_some((SEL_BG, SEL_BG)));
             let mid_content = content(row.number, &mid_text, 1);
             match &mid_content {
                 Some((number, text, tints)) => {
-                    draw_cell(buf, (cols.mid.0, mid_x, cols.mid.1), y, Some((*number, text, tints)), mid_bg, (skip(mid_room), part));
+                    draw_cell(buf, (cols.mid.0, mid_x, cols.mid.1), y, Some((*number, text, tints)), mid_bg, &mid_marks, (skip(mid_room), part));
                     if on_cursor && part == 0 {
                         buf.set_style(Rect::new(cols.mid.0, y, num_w, 1), Style::new().fg(Color::White));
                     }
@@ -380,7 +419,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                         }
                     }
                 }
-                None => draw_cell(buf, (cols.mid.0, mid_x, cols.mid.1), y, None, None, (0, part)),
+                None => draw_cell(buf, (cols.mid.0, mid_x, cols.mid.1), y, None, None, &[], (0, part)),
             }
             // Le curseur : un pavé, d'une autre teinte en insertion.
             let cursor_part = if wrap { cursor_cell / mid_room.max(1) } else { 0 };

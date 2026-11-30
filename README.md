@@ -66,6 +66,8 @@ The three columns are aligned block by block. A change made by one side only is 
 - `Space` keeps the result as it is, and the conflict is settled.
 - `n` and `N` jump to the next and previous conflict, `}` and `{` to the next and previous change, conflict or not.
 
+Inside a conflict, the colour marks only what each side changed, not the whole block: a line a side left untouched keeps the background of an ordinary line, and within a changed line the differing words wear a stronger shade. A conflict can span many lines while each side only touched two of them, and this is how you see which.
+
 The result is edited as in vi. The keys are commands in normal mode; `i`, `a`, `I`, `A`, `o`, `O` or `Enter` switch to insert mode, where they are typed, and `Esc` comes back. `h` `l`, `w` `b` `e`, `0` `$` `^` move in the line, `x` deletes a character, `dd` a line, `u` undoes and `Ctrl+R` redoes, block choices included.
 
 `Ctrl+S` writes the result to the file and nothing more. `S` writes it and stages the file (`git add`), which tells git its conflict is resolved, then opens the next file that still waits; it refuses while a conflict of the file is not settled. When every file is staged, the tool says how to conclude: `git commit` for a merge, `git rebase --continue` for a rebase. Quitting asks first when a result is not written.

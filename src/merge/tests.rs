@@ -9,6 +9,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use ratatui::layout::Position;
+use ratatui::style::Color;
 
 use crate::kit::edit::Mode;
 use crate::kit::git::Repo;
@@ -409,6 +410,57 @@ fn simple_conflicts_merge_word_to_word() {
     press(&mut app, "S");
     assert_eq!(std::fs::read_to_string(dir.join("w.txt")).unwrap(), "let count = sum(items, 0);\nmid\nfn paint(a, b, c) {\n");
     assert!(!git_out(&dir, &["ls-files", "-u"]).contains("w.txt"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Un fichier dont les deux côtés changent chacun une ligne d'un même bloc.
+const TOUCHED: Versions = (
+    "t.txt",
+    "one\ntwo is here\nthree is here\nfour\n",
+    Some("one\nTWO is here\nthree is here\nfour\n"),
+    Some("one\ntwo is here\nTHREE is here\nfour\n"),
+);
+
+#[test]
+fn a_conflict_colours_only_what_each_side_changed() {
+    let dir = make_conflict("touched", &[TOUCHED]);
+    let mut app = open(&dir);
+    for _ in 0..2 {
+        key(&mut app, KeyCode::Tab);
+    }
+    let (width, height) = (120u16, 14u16);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    // Les trois colonnes se partagent la largeur, moins les filets et les flèches.
+    let side = (width - 4) / 3;
+    let (left, right) = (0..side, width - side..width);
+    let text = |y: u16, span: std::ops::Range<u16>| -> String { span.map(|x| buffer[(x, y)].symbol()).collect() };
+    let at = |y: u16, span: std::ops::Range<u16>, needle: &str| -> u16 {
+        let (from, row) = (span.start, text(y, span.clone()));
+        let byte = row.find(needle).unwrap_or_else(|| panic!("{needle} absent de la colonne : {row}"));
+        from + row[..byte].chars().count() as u16
+    };
+    let bg = |y: u16, x: u16| buffer[(x, y)].bg;
+    let first = (0..height).find(|&y| text(y, left.clone()).contains("TWO")).expect("la ligne changée par notre côté");
+
+    // Le bloc fait deux rangées, et chaque côté n'en a changé qu'une : la
+    // couleur ne marque que celle-là.
+    assert_ne!(bg(first, at(first, left.clone(), "TWO")), Color::Reset);
+    assert_eq!(bg(first, at(first, right.clone(), "two")), Color::Reset);
+    let second = first + 1;
+    assert_eq!(bg(second, at(second, left.clone(), "three")), Color::Reset);
+    assert_ne!(bg(second, at(second, right.clone(), "THREE")), Color::Reset);
+
+    // Dans une ligne changée, les mots qui diffèrent portent une teinte plus forte.
+    let word = bg(second, at(second, right.clone(), "THREE"));
+    let rest = bg(second, at(second, right.clone(), "here"));
+    assert_ne!(word, rest);
+    assert_ne!(rest, Color::Reset);
+
+    // Une fois un côté pris, le bloc est réglé et le résultat porte sa couleur.
+    press(&mut app, "<");
+    assert_eq!(app.sheet().unwrap().doc.text(), "one\ntwo is here\nTHREE is here\nfour\n");
     let _ = std::fs::remove_dir_all(dir);
 }
 

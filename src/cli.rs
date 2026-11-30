@@ -82,6 +82,7 @@ Usage: gitmerge [OPTIONS] [PATH]
   --no-syntax  code without syntax highlighting (it needs a 24-bit terminal)
   -h, --help   show this help
 
+Asking a model to resolve a conflict: p, once providers.json names one
 Configuration: see gitlog --help
 
 Three columns: ours on the left, theirs on the right, the result in the middle.

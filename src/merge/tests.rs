@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 use ratatui::style::Color;
 
+use crate::ai::{Idea, Proposal};
 use crate::kit::edit::Mode;
 use crate::kit::git::Repo;
 use crate::kit::term::Screen;
@@ -634,4 +635,132 @@ fn any_keys_at_any_size_keep_the_document_sound() {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Une proposition du modèle : elle entre dans le résultat sans rien décider,
+/// s'explique, offre d'autres idées, et se refuse sans laisser de trace.
+#[test]
+fn a_proposal_is_reviewed_before_it_counts() {
+    let dir = make_conflict("proposal", &[]);
+    let mut app = open(&dir);
+    assert!(matches!(app.files[0].state, FileState::Open(_)), "a.txt s'ouvre sur son conflit");
+    let before = text(&app);
+    let seg = app.sheet().unwrap().pos().seg;
+    let proposal = Proposal {
+        lines: vec!["TWO ours and theirs".to_string()],
+        why: "Both sides renamed the same line, for the same reason.".to_string(),
+        confidence: "high".to_string(),
+        notes: vec!["the helper moved to src/util.rs:88".to_string()],
+        ideas: vec![Idea {
+            label: "keep ours only".to_string(),
+            lines: vec!["TWO ours".to_string()],
+            why: "if their rename is being reverted".to_string(),
+        }],
+        model: "lmstudio/petit".to_string(),
+        looked: vec!["grep TWO".to_string()],
+    };
+    app.open_review(0, seg, proposal);
+
+    // La proposition est dans le résultat, et la ligne d'état dit ce qui l'attend.
+    assert!(text(&app).contains("TWO ours and theirs"), "{}", text(&app));
+    assert!(app.sheet().unwrap().dirty, "le résultat a changé");
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("proposal 1/2 (high confidence)"), "{shown}");
+    assert!(shown.contains("Enter keeps it") && shown.contains("Esc refuses"), "{shown}");
+    // Le bloc proposé porte sa teinte, dans le résultat et nulle part ailleurs.
+    assert_eq!(colour_of(&mut app, "TWO ours and theirs"), Some(Color::Indexed(54)));
+
+    // `e` montre les raisons : pourquoi, ce qu'il reste à vérifier, et l'autre idée.
+    press(&mut app, "e");
+    let panel = screen(&mut app, 120, 20);
+    assert!(panel.contains("Why the model proposes this"), "{panel}");
+    assert!(panel.contains("Both sides renamed the same line"), "{panel}");
+    assert!(panel.contains("the helper moved to src/util.rs:88"), "{panel}");
+    assert!(panel.contains("keep ours only") && panel.contains("grep TWO"), "{panel}");
+    press(&mut app, "e");
+    assert!(!screen(&mut app, 120, 20).contains("Why the model proposes"), "e referme le panneau");
+
+    // `Tab` passe à l'autre idée, et le résultat suit.
+    key(&mut app, KeyCode::Tab);
+    assert!(text(&app).contains("TWO ours\n") && !text(&app).contains("TWO ours and theirs"), "{}", text(&app));
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("proposal 2/2"), "{shown}");
+    key(&mut app, KeyCode::Tab);
+    assert!(text(&app).contains("TWO ours and theirs"), "le tour revient à la proposition de tête");
+
+    // `Échap` refuse : le résultat redevient ce qu'il était, et `u` ramène la proposition.
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(text(&app), before, "refuser ne laisse rien");
+    assert!(screen(&mut app, 120, 16).contains("Proposal refused"));
+    assert!(app.review.is_none());
+    press(&mut app, "u");
+    assert!(text(&app).contains("TWO ours and theirs"), "la proposition se défait et se refait");
+}
+
+/// Accepter garde les lignes comme une modification de plus : elles ne portent
+/// plus la teinte de l'examen, et `u` les défait.
+#[test]
+fn an_accepted_proposal_is_an_edit_like_any_other() {
+    let dir = make_conflict("accepted", &[]);
+    let mut app = open(&dir);
+    let before = text(&app);
+    let seg = app.sheet().unwrap().pos().seg;
+    let proposal = Proposal { lines: vec!["TWO settled".to_string()], why: "both meant the same".to_string(), ..Proposal::default() };
+    app.open_review(0, seg, proposal);
+    assert_eq!(colour_of(&mut app, "TWO settled"), Some(Color::Indexed(54)));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.review.is_none());
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("Proposal kept"), "{shown}");
+    assert!(text(&app).contains("TWO settled"));
+    // Plus en violet : c'est du résultat comme le reste, et le conflit est réglé.
+    assert_ne!(colour_of(&mut app, "TWO settled"), Some(Color::Indexed(54)));
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 0);
+    press(&mut app, "u");
+    assert_eq!(text(&app), before);
+}
+
+/// `p` ne demande rien sans modèle configuré, ni hors d'un conflit : il le dit.
+#[test]
+fn asking_without_a_model_says_so() {
+    let dir = make_conflict("no-model", &[]);
+    let mut app = open(&dir);
+    press(&mut app, "p");
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("no model configured"), "{shown}");
+    assert!(app.pending.is_none(), "rien n'est lancé pour rien");
+    // Sur un changement d'un seul côté, il n'y a pas de conflit à régler.
+    press(&mut app, "}");
+    press(&mut app, "p");
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("No conflict under the cursor"), "{shown}");
+}
+
+/// `P` écrit une consigne de plus avant de demander.
+#[test]
+fn a_note_can_be_added_to_the_ask() {
+    let dir = make_conflict("note", &[]);
+    let mut app = open(&dir);
+    press(&mut app, "P");
+    press(&mut app, "garde leur refonte");
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("note for the model:") && shown.contains("garde leur refonte"), "{shown}");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.prompt.is_none(), "Échap abandonne la consigne");
+    assert!(!screen(&mut app, 120, 16).contains("note for the model"));
+}
+
+/// La couleur de fond de la première cellule d'une ligne du résultat.
+fn colour_of(app: &mut App, needle: &str) -> Option<Color> {
+    let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let mid = 120 / 3;
+    for y in 0..16 {
+        let row: String = (0..120).map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' ')).collect();
+        if let Some(at) = row.find(needle).filter(|at| *at > mid as usize) {
+            return Some(buffer[(at as u16, y)].bg);
+        }
+    }
+    None
 }

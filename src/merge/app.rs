@@ -4,13 +4,15 @@
 use anyhow::Result;
 use ratatui::layout::{Position, Rect};
 
+use crate::ai::brief::{self, Conflict};
+use crate::ai::{Ask, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
 use crate::kit::git::Repo;
 use crate::kit::notice::{Clipboard, Flash};
 use crate::kit::syntax::Tinter;
 use crate::merge::git::{self, Incoming, Unmerged, Versions};
-use crate::merge::model::{Doc, Kind, Pos, Side, Snapshot, State};
+use crate::merge::model::{Doc, Kind, Pos, Segment, Side, Snapshot, State};
 
 /// Rangées gardées au-dessus de l'endroit où l'on saute : un peu de contexte.
 const JUMP_MARGIN: usize = 4;
@@ -230,6 +232,13 @@ impl File {
         }
     }
 
+    pub fn sheet_mut(&mut self) -> Option<&mut Sheet> {
+        match &mut self.state {
+            FileState::Open(sheet) => Some(sheet),
+            _ => None,
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.sheet().is_some_and(|sheet| sheet.dirty)
     }
@@ -301,10 +310,63 @@ pub enum Action {
     PromptSubmit,
     PromptCancel,
     Click(Position),
+    /// `p` / `P` : demander une proposition au modèle, avec une consigne de plus.
+    Propose { note: bool },
+    /// `Entrée` : garder la proposition à l'examen.
+    Accept,
+    /// `Échap` : refuser la proposition, ou renoncer à la demande en cours.
+    Refuse,
+    /// `e` : montrer ou cacher les raisons de la proposition.
+    Explain,
+    /// `Tab` : passer à l'idée suivante de la proposition.
+    Idea(isize),
     /// Réponse à la question posée.
     Answer(bool),
     /// Une touche en attend une autre, ou n'a rien fait : seulement redessiner.
     Redraw,
+}
+
+/// Ce qu'on attend d'un modèle : la demande, et le bloc qu'elle vise.
+pub struct Pending {
+    pub ask: Ask,
+    /// Fichier et bloc d'alors : le curseur a pu bouger depuis.
+    file: usize,
+    seg: usize,
+}
+
+/// Une proposition à l'examen. Elle est déjà dans le résultat, en violet, mais
+/// rien n'est décidé : `Entrée` la garde, `Échap` remet le résultat d'avant.
+pub struct Review {
+    pub proposal: Proposal,
+    /// L'idée retenue parmi les autres ; aucune, c'est la proposition de tête.
+    pub idea: Option<usize>,
+    pub file: usize,
+    pub seg: usize,
+    /// Le résultat d'avant, pour pouvoir refuser.
+    before: (Snapshot, usize, usize),
+    /// Le panneau des raisons est ouvert.
+    pub explain: bool,
+}
+
+impl Review {
+    /// Les idées, la proposition de tête comprise : ce que `Tab` fait défiler.
+    pub fn count(&self) -> usize {
+        self.proposal.ideas.len() + 1
+    }
+
+    /// Rang de l'idée retenue, de 1 à `count`.
+    pub fn rank(&self) -> usize {
+        self.idea.map_or(0, |at| at + 1) + 1
+    }
+}
+
+/// Ce que la saisie du bas attend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    /// Un motif à chercher, cherché à chaque touche.
+    Find,
+    /// Une consigne de plus pour le modèle, lue à la fin.
+    Note,
 }
 
 pub struct App {
@@ -320,8 +382,12 @@ pub struct App {
     pub keys: Keys,
     pub wrap: bool,
     pub help: bool,
-    /// Recherche en cours de saisie.
+    /// Recherche ou consigne en cours de saisie.
     pub prompt: Option<String>,
+    pub asking: Asking,
+    /// Demande au modèle en cours, et proposition à l'examen.
+    pub pending: Option<Pending>,
+    pub review: Option<Review>,
     /// Curseur, vue et recherche d'avant la saisie, pour y revenir.
     before_find: Option<(usize, usize, usize, usize, Option<Find>)>,
     pub confirm: Option<Confirm>,
@@ -350,6 +416,9 @@ impl App {
             wrap: false,
             help: false,
             prompt: None,
+            asking: Asking::Find,
+            pending: None,
+            review: None,
             before_find: None,
             confirm: None,
             flash: Flash::default(),
@@ -372,11 +441,28 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
-        self.flash.expire()
+        let mut dirty = self.flash.expire();
+        // La demande au modèle avance dans son fil : on regarde où elle en est,
+        // sans jamais attendre.
+        if let Some(pending) = &mut self.pending {
+            match pending.ask.poll() {
+                Some(answer) => {
+                    let Some(pending) = self.pending.take() else { return dirty };
+                    match answer {
+                        Ok(proposal) => self.open_review(pending.file, pending.seg, proposal),
+                        Err(why) => self.flash.set(trim(&why)),
+                    }
+                    dirty = true;
+                }
+                // Les secondes qui passent et l'outil en cours s'affichent.
+                None => dirty |= pending.ask.moved(),
+            }
+        }
+        dirty
     }
 
     pub fn busy(&self) -> bool {
-        self.flash.is_shown()
+        self.flash.is_shown() || self.pending.is_some()
     }
 
     pub fn file(&self) -> Option<&File> {
@@ -478,20 +564,47 @@ impl App {
                 }
             }
             Action::Find => self.open_find(),
+            Action::Propose { note } => match note {
+                true => self.open_note(),
+                false => self.propose(None),
+            },
+            Action::Accept => self.accept(),
+            Action::Refuse => self.refuse(),
+            Action::Explain => {
+                if let Some(review) = &mut self.review {
+                    review.explain = !review.explain;
+                }
+            }
+            Action::Idea(delta) => self.other_idea(delta),
             Action::PromptKey(c) => {
+                let live = self.asking == Asking::Find;
                 if let Some(query) = &mut self.prompt {
                     query.push(c);
-                    self.find_live();
+                    if live {
+                        self.find_live();
+                    }
                 }
             }
             Action::PromptBackspace => {
+                let live = self.asking == Asking::Find;
                 if let Some(query) = &mut self.prompt {
                     query.pop();
-                    self.find_live();
+                    if live {
+                        self.find_live();
+                    }
                 }
             }
-            Action::PromptSubmit => self.close_find(true),
-            Action::PromptCancel => self.close_find(false),
+            Action::PromptSubmit => match self.asking {
+                Asking::Find => self.close_find(true),
+                Asking::Note => {
+                    let note = self.prompt.take();
+                    self.propose(note);
+                }
+            },
+            Action::PromptCancel => match self.asking {
+                Asking::Find => self.close_find(false),
+                Asking::Note => self.prompt = None,
+            },
             Action::Click(at) => self.click(at),
             Action::Answer(_) | Action::Redraw => {}
         }
@@ -617,7 +730,7 @@ impl App {
     }
 
     /// Ce qu'il reste à régler dans le fichier, pour finir un message.
-    fn left_to_do(sheet: &Sheet) -> String {
+    pub(crate) fn left_to_do(sheet: &Sheet) -> String {
         match sheet.unresolved() {
             0 => "no conflict left: Ctrl+S saves, S stages".to_string(),
             1 => "1 conflict left".to_string(),
@@ -830,8 +943,155 @@ impl App {
     }
 
     /// `/` : ouvre la saisie d'une recherche dans le résultat.
+    /// `P` : une consigne de plus pour le modèle, avant de demander.
+    fn open_note(&mut self) {
+        self.leave_insert();
+        self.asking = Asking::Note;
+        self.prompt = Some(String::new());
+    }
+
+    /// `p` : demande au modèle une résolution du conflit sous le curseur. La
+    /// demande part dans un fil : la fusion reste utilisable pendant ce temps.
+    fn propose(&mut self, note: Option<String>) {
+        if self.pending.is_some() {
+            self.flash.set("The model is already working; Esc gives it up");
+            return;
+        }
+        self.leave_insert();
+        let Some(conflict) = self.conflict() else { return };
+        let seg = self.sheet().map_or(0, |sheet| sheet.pos().seg);
+        match Ask::new(conflict, note) {
+            Ok(ask) => self.pending = Some(Pending { ask, file: self.current, seg }),
+            Err(why) => self.flash.set(trim(&why)),
+        }
+    }
+
+    /// Le conflit sous le curseur, tel que le modèle le recevra.
+    fn conflict(&mut self) -> Option<Conflict> {
+        let (root, repo) = (self.repo.root.clone(), self.repo.name.clone());
+        let (operation, theirs, ours) = (self.incoming.operation.to_string(), self.incoming.name.clone(), self.ours.clone());
+        let path = self.file().map(|file| file.entry.path.clone());
+        let Some(sheet) = self.sheet() else {
+            self.flash.set("No file open here");
+            return None;
+        };
+        let seg = sheet.pos().seg;
+        let segment: &Segment = sheet.doc.segs.get(seg)?;
+        if segment.kind != Kind::Conflict {
+            self.flash.set("No conflict under the cursor: p asks about a conflict");
+            return None;
+        }
+        // Le bloc dans ses trois versions, et le résultat autour de lui.
+        let lines: Vec<String> = sheet.doc.lines().map(str::to_string).collect();
+        let start = sheet.doc.line_number(Pos { seg, line: 0 });
+        let (before, after) = brief::around(&lines, start.min(lines.len()), start + segment.lines.len());
+        Some(Conflict {
+            root,
+            repo,
+            path: path?,
+            operation,
+            ours,
+            theirs,
+            line: start + 1,
+            base: segment.base.clone(),
+            our_lines: sheet.doc.ours[segment.left.clone()].to_vec(),
+            their_lines: sheet.doc.theirs[segment.right.clone()].to_vec(),
+            before,
+            after,
+        })
+    }
+
+    /// La proposition arrive : elle entre dans le résultat, et attend son sort.
+    /// `file` et `seg` sont ceux d'alors : le curseur a pu bouger entre-temps.
+    pub(crate) fn open_review(&mut self, file: usize, seg: usize, proposal: Proposal) {
+        let fits = self.files.get(file).and_then(File::sheet).is_some_and(|sheet| seg < sheet.doc.segs.len());
+        if !fits {
+            self.flash.set("The file changed while the model was working; ask again");
+            return;
+        }
+        self.current = file;
+        let sheet = self.files[file].sheet_mut().expect("le fichier est ouvert");
+        let before = (sheet.doc.snapshot(), sheet.row, sheet.col);
+        self.review = Some(Review { proposal, idea: None, file, seg, before, explain: false });
+        self.show_idea();
+    }
+
+    /// Pose dans le résultat les lignes de l'idée retenue, à la place de ce qui
+    /// y était : on repart toujours du résultat d'avant la proposition.
+    fn show_idea(&mut self) {
+        let mode = self.mode;
+        let Some(review) = &self.review else { return };
+        let (seg, file) = (review.seg, review.file);
+        let lines = review.proposal.lines(review.idea).to_vec();
+        let before = review.before.0.clone();
+        let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) else { return };
+        sheet.record();
+        sheet.doc.restore(before);
+        let number = sheet.doc.line_number(Pos { seg, line: 0 });
+        let row = sheet.doc.seg_row(seg);
+        sheet.doc.resolve(seg, lines);
+        (sheet.row, sheet.col) = (row, 0);
+        sheet.changed(number);
+        sheet.settle(mode);
+        sheet.keep_column();
+    }
+
+    /// `Tab` : l'idée suivante, la proposition de tête comprise.
+    fn other_idea(&mut self, delta: isize) {
+        let Some(review) = &mut self.review else { return };
+        let count = review.count() as isize;
+        if count < 2 {
+            self.flash.set("The model offered no other idea");
+            return;
+        }
+        let at = review.idea.map_or(0, |at| at as isize + 1);
+        let next = (at + delta).rem_euclid(count);
+        review.idea = (next > 0).then(|| (next - 1) as usize);
+        review.explain = false;
+        self.show_idea();
+        let said = match &self.review {
+            Some(review) => match review.proposal.ideas.get(review.idea.unwrap_or(usize::MAX)) {
+                Some(idea) => format!("{} · {}/{}", idea.label, review.rank(), review.count()),
+                None => format!("The model's own proposal · 1/{}", review.count()),
+            },
+            None => String::new(),
+        };
+        self.flash.set(said);
+    }
+
+    /// `Entrée` : la proposition reste, comme une modification de plus — `u` la défait.
+    fn accept(&mut self) {
+        let Some(review) = self.review.take() else { return };
+        let left = self.files.get(review.file).and_then(File::sheet).map(Self::left_to_do);
+        let said = match left {
+            Some(left) => format!("Proposal kept · {left}"),
+            None => "Proposal kept".to_string(),
+        };
+        self.flash.set(said);
+    }
+
+    /// `Échap` : renonce à la demande en cours, ou remet le résultat d'avant la
+    /// proposition.
+    fn refuse(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.flash.set(format!("Gave up asking {}", pending.ask.model));
+            return;
+        }
+        let Some(review) = self.review.take() else { return };
+        let mode = self.mode;
+        let (snapshot, row, col) = review.before;
+        let Some(sheet) = self.files.get_mut(review.file).and_then(File::sheet_mut) else { return };
+        sheet.record();
+        sheet.doc.restore(snapshot);
+        (sheet.row, sheet.col) = (row, col);
+        sheet.changed(0);
+        sheet.settle(mode);
+        self.flash.set("Proposal refused");
+    }
+
     fn open_find(&mut self) {
         self.leave_insert();
+        self.asking = Asking::Find;
         let Some(sheet) = self.sheet_mut() else { return };
         self.before_find = Some((sheet.row, sheet.col, sheet.top, sheet.x, sheet.find.take()));
         self.prompt = Some(String::new());
@@ -891,7 +1151,7 @@ impl App {
     pub fn shown_find(&self) -> Option<(&str, bool, Option<usize>, usize)> {
         let find = self.sheet().and_then(|sheet| sheet.find.as_ref());
         let state = (find.and_then(|find| find.current), find.map_or(0, |find| find.hits.len()));
-        match &self.prompt {
+        match self.prompt.as_ref().filter(|_| self.asking == Asking::Find) {
             Some(query) => Some((query, true, state.0, state.1)),
             None => find.map(|find| (find.query.as_str(), false, state.0, state.1)),
         }
@@ -938,5 +1198,14 @@ impl App {
         }
         sheet.settle(mode);
         sheet.keep_column();
+    }
+}
+
+/// Un message d'erreur tient sur la ligne d'état : sa première ligne, coupée.
+fn trim(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    match line.chars().count() > 110 {
+        true => format!("{}…", line.chars().take(109).collect::<String>()),
+        false => line.to_string(),
     }
 }

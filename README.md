@@ -74,6 +74,26 @@ The result is edited as in vi, with the cursor of the terminal: a block over the
 
 `/` searches the result, `z` wraps the long lines, `y` copies the line under the cursor and `R` reads the conflicts again from git, as in the other tools.
 
+### Asking a model
+
+`p` asks a model to resolve the conflict under the cursor. It answers with lines, and with the reasons for them; nothing is decided until you say so.
+
+The model does not merely read the block. It is given the three versions, the lines around them, and the commits of each side on that file — then it reads the repository itself, with five read-only tools: `git_log` and `git_show` for the intent behind a change, `git_diff` for a whole side, `read_file` for the code as it stands, and `grep` for where something went. That last one is the point of the exercise: when a side moved or renamed the code the other side changed, the resolution is not in the block, and a model that cannot look around will quietly drop one side's work. It has no tool that writes.
+
+While it works, the status bar says what it is reading and for how long; `Esc` gives it up. The answer arrives in the result in violet — a shade that is neither taken, dropped nor edited, so a proposal is never mistaken for a decision:
+
+- `Enter` keeps it. It becomes an edit like any other, and `u` undoes it.
+- `Esc` refuses it: the result goes back to what it was, and `u` brings the proposal back if you change your mind.
+- `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere, a file the change should follow — and what it read to say so.
+- `Tab` cycles through its other ideas, when the choice depends on something only you know. Each one lands in the result in turn, so you compare the code, not the description.
+- `P` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
+
+The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays usable: move, read, settle another conflict.
+
+What leaves your machine: the block in its three versions, the lines around it, the commit subjects of that file, and whatever the model then asks to read. A local server (LM Studio, Ollama) keeps all of it on the machine; a hosted provider does not. There is no model configured until you write one in `providers.json`, and `p` says so rather than guessing one.
+
+The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this.
+
 What it does not do yet: a file deleted on one side, a binary file and a file that is not UTF-8 are listed but have to be settled with git; the result always starts from the versions git keeps in its index, so hand edits already made in the conflicted file are not picked up (a message says so); and there is no selection with the mouse in this tool.
 
 ## Display
@@ -117,7 +137,7 @@ The action names are those of `gitlog` and `gitchange`:
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-with-a-note`
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 
@@ -168,4 +188,12 @@ Read, and nothing uses it yet: the file is there so a tool of the suite can find
 
 A variable that is unset, or set to nothing, is reported as missing rather than taken for an empty key, and the key is never printed: a trace shows where it comes from, never what it is. `options.baseURL` accepts `{env:…}` too, resolved when the file is read; if the variable is missing the address is kept as written and the line is reported at startup.
 
-The `provider` entries and the default `model` are parsed; nothing is sent anywhere yet.
+The `provider` entries and the default `model` are read; `model` names the one `gitmerge` asks with (see [Asking a model](#asking-a-model)). The two providers the suite knows need no address: `anthropic` and `openai` have theirs, and speak their own dialect; anything else speaks the dialect of OpenAI and gives its `options.baseURL`.
+
+`instructions` adds files whose content is appended to what the model is told — the habits of the house, or the language you want the reasons in:
+
+```jsonc
+{ "instructions": ["gitt.md", "~/notes/merge-style.md"] }
+```
+
+A relative path is read from the configuration folder.

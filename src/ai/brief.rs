@@ -1,0 +1,194 @@
+//! Ce qu'on dit au modèle : sa mission, et le conflit tel qu'on le voit. Le
+//! dossier est volontairement court — le bloc, son contexte, et les commits des
+//! deux côtés ; le modèle va chercher le reste lui-même avec les outils.
+
+use std::path::{Path, PathBuf};
+
+use crate::kit::config;
+use crate::kit::git::output;
+
+/// Lignes du résultat données autour du bloc.
+const CONTEXT: usize = 24;
+
+/// Commits donnés d'emblée pour chaque côté.
+const COMMITS: usize = 12;
+
+/// Le conflit à régler, tel que `gitmerge` le voit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub root: PathBuf,
+    pub repo: String,
+    pub path: String,
+    /// `merge`, `rebase`… et le nom de ce qui arrive.
+    pub operation: String,
+    pub ours: String,
+    pub theirs: String,
+    /// Numéro de la première ligne du bloc dans le résultat.
+    pub line: usize,
+    pub base: Vec<String>,
+    pub our_lines: Vec<String>,
+    pub their_lines: Vec<String>,
+    /// Le résultat juste avant et juste après le bloc.
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+/// Sa mission, la même à chaque fois. Ce qui dépend du conflit est dans le
+/// dossier, pas ici : un fournisseur peut mettre cette consigne en cache.
+pub fn system() -> String {
+    let mut text = MISSION.to_string();
+    // `instructions` de la configuration, dans le format d'opencode : des
+    // fichiers, dont le contenu s'ajoute à la consigne. C'est là qu'on demande
+    // une explication en français, ou les usages de la maison.
+    for path in &config::config().instructions {
+        match read(path) {
+            Some(added) => text.push_str(&format!("\n\n{}", added.trim())),
+            None => text.push_str(&format!("\n\n(the instructions of {path} could not be read)")),
+        }
+    }
+    text
+}
+
+/// Un fichier d'instructions : sous le dossier de configuration, ou absolu,
+/// `~` compris.
+fn read(path: &str) -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let full = match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home?).join(rest),
+        None => match Path::new(path).is_absolute() {
+            true => PathBuf::from(path),
+            false => config::dir()?.join(path),
+        },
+    };
+    std::fs::read_to_string(full).ok()
+}
+
+const MISSION: &str = "\
+You resolve one git merge conflict, and nothing else.
+
+The block comes in three versions: BASE, the common ancestor; OURS, the side \
+already in place; THEIRS, the side coming in. Write the lines that keep what \
+both sides meant.
+
+Work like a reviewer who has to answer for the result:
+- Read what each side did against BASE, and why it did it. git_log and \
+git_show give you the intent behind a change; a one-line diff rarely does.
+- Never drop one side's intent to make the merge simple. A side that renamed, \
+moved or rewrote code still means it: follow it with grep and git_diff, and \
+apply the other side's change where the code lives now.
+- Keep the file's own habits: indentation, quotes, naming, the language of its \
+comments and strings.
+- Suspect the easy answer. If both sides touched the same line for different \
+reasons, the resolution is usually both intents, not one of them.
+
+Then call propose, once:
+- lines: the block, and only the block. No merge markers, no surrounding \
+context, no commentary between the lines. An empty array means the block is \
+removed.
+- why: what each side wanted, and how these lines keep both. A few sentences, \
+no padding.
+- notes: what the reader must check that you could not, above all code you \
+found elsewhere, with its file and line.
+- alternatives: the other defensible resolutions, when the choice depends on \
+something only the reader knows.
+
+You read the repository and nothing else: there is no tool that writes, and the \
+reader accepts or refuses your lines themselves.";
+
+impl Conflict {
+    /// Le dossier du conflit, tel que le modèle le reçoit.
+    pub fn brief(&self) -> String {
+        let mut text = String::new();
+        let operation = match self.operation.is_empty() {
+            true => format!("Conflicts on {}, with no operation in progress.", self.ours),
+            false => format!("{} of {} into {}.", self.operation, self.theirs, self.ours),
+        };
+        text.push_str(&format!("Repository: {}\n{operation}\n", self.repo));
+        let facts = facts(&self.root, &self.operation);
+        text.push_str(&format!(
+            "OURS is {} ({}), THEIRS is {} ({}), BASE is their common ancestor ({}).\n",
+            self.ours, facts.ours, self.theirs, facts.theirs, facts.base
+        ));
+        text.push_str(&format!(
+            "The three versions of the whole file are the git stages: git_show :1:{} for BASE, :2: for OURS, :3: for THEIRS.\n",
+            self.path
+        ));
+        text.push_str(&format!("\nFile: {}, block at line {}.\n", self.path, self.line));
+
+        let block = |name: &str, lines: &[String]| match lines.is_empty() {
+            true => format!("\n--- {name} (nothing)\n"),
+            false => format!("\n--- {name} ({} lines)\n{}\n", lines.len(), lines.join("\n")),
+        };
+        text.push_str(&block("BASE", &self.base));
+        text.push_str(&block("OURS", &self.our_lines));
+        text.push_str(&block("THEIRS", &self.their_lines));
+        if !self.before.is_empty() {
+            text.push_str(&format!("\n--- the lines just above the block\n{}\n", self.before.join("\n")));
+        }
+        if !self.after.is_empty() {
+            text.push_str(&format!("\n--- the lines just below the block\n{}\n", self.after.join("\n")));
+        }
+        // Les commits de chaque côté sur ce fichier : l'intention, en une ligne.
+        for (name, range) in [("our side", &facts.our_range), ("the incoming side", &facts.their_range)] {
+            let Some(range) = range else { continue };
+            let log = log(&self.root, range, &self.path);
+            if !log.is_empty() {
+                text.push_str(&format!("\n--- commits of {name} on this file ({range})\n{log}\n"));
+            }
+        }
+        text
+    }
+}
+
+/// Les révisions du conflit, telles que les outils les acceptent.
+struct Facts {
+    ours: String,
+    theirs: String,
+    base: String,
+    our_range: Option<String>,
+    their_range: Option<String>,
+}
+
+fn facts(root: &Path, operation: &str) -> Facts {
+    let short = |rev: &str| output(root, &["rev-parse", "--short", rev]).map(|hex| hex.trim().to_string()).ok();
+    let head = match operation {
+        "merge" => "MERGE_HEAD",
+        "rebase" => "REBASE_HEAD",
+        "cherry-pick" => "CHERRY_PICK_HEAD",
+        "revert" => "REVERT_HEAD",
+        _ => "",
+    };
+    let ours = short("HEAD").unwrap_or_else(|| "HEAD".to_string());
+    let theirs = short(head).unwrap_or_default();
+    let base = match theirs.is_empty() {
+        true => String::new(),
+        false => output(root, &["merge-base", "HEAD", &theirs]).map(|hex| hex.trim()[..12.min(hex.trim().len())].to_string()).unwrap_or_default(),
+    };
+    let range = |from: &str, to: &str| (!from.is_empty() && !to.is_empty()).then(|| format!("{from}..{to}"));
+    Facts {
+        our_range: range(&base, &ours),
+        their_range: range(&base, &theirs),
+        theirs: match theirs.is_empty() {
+            true => "not a revision here".to_string(),
+            false => theirs.clone(),
+        },
+        base: match base.is_empty() {
+            true => "unknown".to_string(),
+            false => base.clone(),
+        },
+        ours,
+    }
+}
+
+fn log(root: &Path, range: &str, path: &str) -> String {
+    let limit = COMMITS.to_string();
+    let call = ["log", "--no-decorate", "--date=short", "--format=%h %ad %an %s", "-n", &limit, range, "--", path];
+    output(root, &call).map(|text| text.trim_end().to_string()).unwrap_or_default()
+}
+
+/// Le contexte d'un bloc : ce qu'on donne au-dessus et au-dessous.
+pub fn around(lines: &[String], from: usize, to: usize) -> (Vec<String>, Vec<String>) {
+    let before = lines[from.saturating_sub(CONTEXT)..from].to_vec();
+    let after = lines[to.min(lines.len())..(to + CONTEXT).min(lines.len())].to_vec();
+    (before, after)
+}

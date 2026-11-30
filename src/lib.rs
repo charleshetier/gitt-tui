@@ -10,6 +10,7 @@
 //!
 //! Chaque outil est un binaire de quelques lignes, dans `src/bin`.
 
+mod ai;
 mod cli;
 mod kit;
 mod log;

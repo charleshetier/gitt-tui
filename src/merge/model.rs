@@ -454,6 +454,19 @@ impl Doc {
         true
     }
 
+    /// Règle un bloc avec des lignes venues d'ailleurs — la proposition d'un
+    /// modèle. Les deux côtés sont tenus pour pris : ces lignes les remplacent.
+    pub fn resolve(&mut self, seg: usize, lines: Vec<String>) -> bool {
+        if !self.segs.get(seg).is_some_and(|segment| segment.kind != Kind::Equal) {
+            return false;
+        }
+        let segment = self.seg_mut(seg);
+        segment.lines = lines;
+        (segment.left_state, segment.right_state) = (State::Applied, State::Applied);
+        self.prune();
+        true
+    }
+
     /// Lignes d'une colonne d'un bloc : les nôtres, celles qui arrivent, ou le résultat.
     pub fn column(&self, seg: usize, side: Option<Side>) -> &[String] {
         let Some(segment) = self.segs.get(seg) else { return &[] };

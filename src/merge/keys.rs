@@ -87,6 +87,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("delete-char", "x"),
     ("delete-line", "d"),
     ("undo", "u"),
+    ("propose", "p"),
+    ("propose-with-a-note", "P"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -109,6 +111,38 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             KeyCode::Esc => Action::PromptCancel,
             _ => return None,
         });
+    }
+    // Une proposition est à l'examen : ces touches lui répondent, les autres
+    // continuent de servir — on doit pouvoir lire le code avant de décider. En
+    // insertion, rien n'est détourné : les touches s'écrivent.
+    if app.mode == Mode::Normal
+        && let Some(review) = &app.review
+    {
+        // Le panneau des raisons retient les touches, comme l'aide.
+        if review.explain {
+            return match key.code {
+                KeyCode::Enter => Some(Action::Accept),
+                KeyCode::Tab => Some(Action::Idea(1)),
+                KeyCode::BackTab => Some(Action::Idea(-1)),
+                KeyCode::Esc | KeyCode::Char('e' | 'q') => Some(Action::Explain),
+                _ => None,
+            };
+        }
+        let answered = match key.code {
+            KeyCode::Enter => Some(Action::Accept),
+            KeyCode::Esc => Some(Action::Refuse),
+            KeyCode::Char('e') => Some(Action::Explain),
+            KeyCode::Tab => Some(Action::Idea(1)),
+            KeyCode::BackTab => Some(Action::Idea(-1)),
+            _ => None,
+        };
+        if answered.is_some() {
+            return answered;
+        }
+    }
+    // Le modèle travaille : on peut y renoncer.
+    if app.pending.is_some() && app.mode == Mode::Normal && key.code == KeyCode::Esc {
+        return Some(Action::Refuse);
     }
     if ctrl && key.code == KeyCode::Char('s') {
         return Some(Action::Save);
@@ -163,6 +197,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('z') => Action::Wrap,
         KeyCode::Char('y') => Action::Copy,
         KeyCode::Char('/') => Action::Find,
+        KeyCode::Char('p') => Action::Propose { note: false },
+        KeyCode::Char('P') => Action::Propose { note: true },
         _ => return None,
     })
 }

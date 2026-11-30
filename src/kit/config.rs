@@ -56,6 +56,10 @@ pub struct Config {
     /// couleur. Elles s'ajoutent au thème intégré, ou en remplacent une règle.
     pub theme: Vec<(String, u32)>,
     pub providers: Providers,
+    /// Fichiers de consignes ajoutés à ce qu'on demande au modèle, dans le
+    /// format d'opencode : c'est là qu'on met les usages de la maison, ou la
+    /// langue dans laquelle on veut les explications.
+    pub instructions: Vec<String>,
     /// Ce qui n'a pas pu être lu, à dire à l'utilisateur.
     pub notes: Vec<String>,
 }
@@ -168,6 +172,13 @@ impl Config {
                 None => notes.push("model: expected \"provider/model\"".to_string()),
             }
         }
+        // `instructions` : un fichier, ou plusieurs.
+        match value.get("instructions") {
+            None => {}
+            Some(Value::String(path)) => self.instructions.push(path.clone()),
+            Some(Value::Array(paths)) => self.instructions.extend(paths.iter().filter_map(Value::as_str).map(str::to_string)),
+            Some(_) => notes.push("instructions: expected a file path, or a list of them".to_string()),
+        }
         let Some(providers) = value.get("provider") else { return notes };
         let Some(providers) = providers.as_object() else { return vec!["provider: expected an object".to_string()] };
         for (id, provider) in providers {
@@ -225,6 +236,12 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Un fournisseur dont on ne sait que le nom : celui que `model` désigne
+    /// sans qu'aucun bloc `provider` le décrive.
+    pub fn named(id: &str) -> Provider {
+        Provider { id: id.to_string(), name: id.to_string(), npm: None, base_url: None, api_key: None, models: Vec::new() }
+    }
+
     /// La clé à présenter : celle du fichier, et sinon la variable
     /// d'environnement que les clients attendent par convention.
     pub fn key(&self) -> Secret {

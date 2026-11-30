@@ -10,10 +10,10 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::kit::edit::{self, Mode};
 use crate::kit::paint::{
     ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
-    draw_flash, draw_help, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
+    draw_flash, draw_help, draw_panel, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
-use crate::merge::app::{App, Confirm, FileState, HitMap, SCROLL_MARGIN, Sheet};
+use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, Review, SCROLL_MARGIN, Sheet};
 use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
@@ -39,6 +39,17 @@ const WORD_ADD_SYNTAX: Color = Color::Rgb(0, 124, 0);
 /// fois ramené à 256 couleurs.
 const MANUAL_BG: Color = Color::Indexed(23);
 const MANUAL_SYNTAX_BG: Color = Color::Rgb(0, 55, 75);
+/// Fonds d'une proposition du modèle, à l'examen : ni prise ni écartée, un
+/// violet qu'on ne confond avec rien d'autre dans la palette. Comme les autres,
+/// il tient en trois tons, et reste violet une fois ramené à 256 couleurs.
+const PROPOSED_BG: Color = Color::Indexed(54);
+const PROPOSED_LINE: Color = Color::Indexed(91);
+const PROPOSED_WORD: Color = Color::Indexed(134);
+const PROPOSED_SYNTAX_BG: Color = Color::Rgb(52, 10, 96);
+const PROPOSED_LINE_SYNTAX: Color = Color::Rgb(88, 24, 140);
+const PROPOSED_WORD_SYNTAX: Color = Color::Rgb(132, 60, 180);
+/// Teinte du texte qui parle de la proposition : la ligne d'état, le panneau.
+const PROPOSED_FG: Color = Color::Indexed(177);
 /// Flèches qui prennent un côté.
 const TAKE_LEFT: &str = "»";
 const TAKE_RIGHT: &str = "«";
@@ -79,7 +90,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(buf, app, Rect::new(area.x, area.y, area.width, 1));
     draw_rule(buf, app, cols, Rect::new(area.x, area.y + 1, area.width, 1));
 
-    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax };
+    // La proposition ne se teinte que dans le fichier où elle est.
+    let proposed = app.review.as_ref().filter(|review| review.file == app.current).map(|review| review.seg);
+    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed };
     // Le fichier ouvert, ou ce qui tient lieu de document : un refus, ou la fin.
     let (message, caret) = match app.files.get_mut(app.current).map(|file| &mut file.state) {
         Some(FileState::Open(sheet)) => {
@@ -112,9 +125,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.help {
         draw_help(buf, area, SHORTCUTS);
     }
+    if let Some(review) = app.review.as_ref().filter(|review| review.explain) {
+        draw_why(buf, area, review);
+    }
     // Le curseur du terminal se pose en dernier, et seulement quand rien ne
     // recouvre le document : sinon le terminal n'en montre aucun.
-    let busy = app.help || app.confirm.is_some() || app.prompt.is_some();
+    let busy = app.help || app.confirm.is_some() || app.prompt.is_some() || app.review.as_ref().is_some_and(|review| review.explain);
     if let Some(at) = caret.filter(|_| !busy) {
         frame.set_cursor_position(at);
     }
@@ -189,6 +205,8 @@ struct View {
     wrap: bool,
     mode: Mode,
     syntax: bool,
+    /// Bloc où se trouve la proposition à l'examen, s'il est dans ce fichier.
+    proposed: Option<usize>,
 }
 
 /// Fonds des blocs, selon que la coloration syntaxique est active.
@@ -199,6 +217,7 @@ struct Palette {
     taken: Ladder,
     dropped: Ladder,
     manual: Color,
+    proposed: Ladder,
 }
 
 /// Les trois niveaux d'une teinte : le bloc tout entier, la ligne qu'un côté a
@@ -222,6 +241,7 @@ impl Palette {
                 taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD_SYNTAX },
                 dropped,
                 manual: MANUAL_SYNTAX_BG,
+                proposed: Ladder { block: PROPOSED_SYNTAX_BG, line: PROPOSED_LINE_SYNTAX, word: PROPOSED_WORD_SYNTAX },
             },
             false => Palette {
                 pending: Ladder { block: tones.del, line: tones.del_mark, word: WORD_DEL },
@@ -229,6 +249,7 @@ impl Palette {
                 taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD },
                 dropped,
                 manual: MANUAL_BG,
+                proposed: Ladder { block: PROPOSED_BG, line: PROPOSED_LINE, word: PROPOSED_WORD },
             },
         }
     }
@@ -246,12 +267,20 @@ enum Column {
 /// est pris, gris pour ce qui est écarté. Le bloc entier porte sa teinte, pour
 /// qu'on voie où il commence et où il finit ; dans un conflit, la ligne que cette
 /// colonne a changée monte d'un ton, et les mots qui y diffèrent d'un ton encore.
-fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool, touched: bool) -> Option<(Color, Color)> {
+fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool, touched: bool, proposed: bool) -> Option<(Color, Color)> {
     // Hors d'un conflit, tout le bloc est le changement : il n'y a rien à détacher.
     let level = |ladder: Ladder| match seg.kind == Kind::Conflict && touched {
         true => (ladder.line, ladder.word),
         false => (ladder.block, ladder.block),
     };
+    // Une proposition à l'examen teinte le bloc entier : rien n'y est encore
+    // pris ni écarté, et le résultat porte le ton de fond, d'un bout à l'autre.
+    if proposed {
+        return match column {
+            Column::Result => Some((palette.proposed.block, palette.proposed.block)),
+            Column::Side(side) => seg.changed(side).then(|| level(palette.proposed)),
+        };
+    }
     let pending = level(if simple { palette.simple } else { palette.pending });
     match column {
         Column::Side(side) => seg.changed(side).then(|| match seg.state(side) {
@@ -430,6 +459,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         let bar = if row.seg == current_seg && seg.kind != Kind::Equal { Style::new().fg(ACCENT) } else { dim };
         let studied = studied.iter().find(|(seg, ..)| *seg == row.seg);
         let easy = studied.is_some_and(|(_, simple, _)| *simple);
+        let proposed = view.proposed == Some(row.seg);
         // Ce que cette rangée a changé dans chaque colonne, et la ligne de la
         // base qu'elle remplace : de quoi n'en teinter que les mots qui diffèrent.
         let touched = |column: usize| -> (bool, &[String], Option<usize>) {
@@ -455,14 +485,14 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 let at_column = if column == Column::Side(Side::Left) { 0 } else { 2 };
                 let marks = content.as_ref().map(|(_, text, _)| marks(at_column, text)).unwrap_or_default();
                 let content = content.as_ref().map(|(number, text, tints)| (*number, text.as_str(), tints.as_slice()));
-                let bg = tone(seg, column, palette, easy, touched(at_column).0);
+                let bg = tone(seg, column, palette, easy, touched(at_column).0, proposed);
                 draw_cell(buf, at, y, content, bg, &marks, (skip, part));
             };
             side(buf, (cols.left.0, left_x, cols.left.1), content(left, &left_text, 0), Column::Side(Side::Left), skip(left_room));
             side(buf, (cols.right.0, right_x, cols.right.1), content(right, &right_text, 2), Column::Side(Side::Right), skip(right_room));
             let mid = (mid_x, y, cols.mid.1);
             let mid_marks = mid_text.as_deref().map(|text| marks(1, text)).unwrap_or_default();
-            let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0).or(on_cursor.then_some((SEL_BG, SEL_BG)));
+            let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0, proposed).or(on_cursor.then_some((SEL_BG, SEL_BG)));
             let mid_content = content(row.number, &mid_text, 1);
             match &mid_content {
                 Some((number, text, tints)) => {
@@ -540,6 +570,34 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
         put(buf, area.x + 1, area.y, end, &ask, base.fg(Color::Yellow).add_modifier(Modifier::BOLD));
         return;
     }
+    // Une consigne pour le modèle s'écrit là où se cherche un motif.
+    if let Some(note) = app.prompt.as_ref().filter(|_| app.asking == Asking::Note) {
+        draw_find_bar(buf, area, "note for the model:", note, true, "Enter asks · Esc gives it up");
+        return;
+    }
+    // Le modèle travaille : ce qu'il fait, et depuis quand.
+    if let Some(pending) = &app.pending {
+        let ask = &pending.ask;
+        let text = format!("asking {} · {} · {}s · Esc gives it up", ask.model, ask.doing, ask.waited());
+        put(buf, area.x + 1, area.y, end, &text, base.fg(ACCENT).add_modifier(Modifier::BOLD));
+        return;
+    }
+    // Une proposition attend son sort : rien n'est décidé tant qu'on n'a pas répondu.
+    if let Some(review) = &app.review {
+        let mut text = match review.count() {
+            1 => "proposal".to_string(),
+            count => format!("proposal {}/{count}", review.rank()),
+        };
+        if !review.proposal.confidence.is_empty() {
+            text.push_str(&format!(" ({} confidence)", review.proposal.confidence));
+        }
+        text.push_str(" · Enter keeps it · Esc refuses · e why");
+        if review.count() > 1 {
+            text.push_str(" · Tab another idea");
+        }
+        put(buf, area.x + 1, area.y, end, &text, base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD));
+        return;
+    }
     if let Some((query, editing, current, count)) = app.shown_find()
         && (editing || app.mode == Mode::Normal)
     {
@@ -584,35 +642,111 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
 }
 
 /// Raccourcis du panneau d'aide : (touches, effet). Sans touche : un titre.
+/// Panneau des raisons d'une proposition : pourquoi ces lignes, ce qu'il reste à
+/// vérifier ailleurs, les autres idées, et ce que le modèle a regardé pour le
+/// dire. C'est de quoi juger sans relire tout le dépôt.
+fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
+    let proposal = &review.proposal;
+    let room = (area.width.saturating_sub(10)).min(80) as usize;
+    // Chaque ligne : son retrait, et si c'est un titre.
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let title = |lines: &mut Vec<(bool, String)>, text: &str| {
+        if !lines.is_empty() {
+            lines.push((false, String::new()));
+        }
+        lines.push((true, text.to_string()));
+    };
+    let idea = review.idea.and_then(|at| proposal.ideas.get(at));
+    let what = match idea {
+        Some(idea) => format!("{} · {}/{}", idea.label, review.rank(), review.count()),
+        None => format!("the model's own proposal · 1/{}", review.count()),
+    };
+    lines.push((true, what));
+    lines.extend(fold(proposal.why(review.idea), room).into_iter().map(|line| (false, line)));
+    if !proposal.notes.is_empty() {
+        title(&mut lines, "To check");
+        for note in &proposal.notes {
+            for (at, line) in fold(note, room - 2).into_iter().enumerate() {
+                lines.push((false, format!("{} {line}", if at == 0 { "·" } else { " " })));
+            }
+        }
+    }
+    if !proposal.ideas.is_empty() {
+        title(&mut lines, "Other ideas · Tab");
+        for (at, other) in proposal.ideas.iter().enumerate() {
+            let here = review.idea == Some(at);
+            lines.push((false, format!("{} {}", if here { "›" } else { " " }, other.label)));
+        }
+    }
+    if !proposal.looked.is_empty() {
+        title(&mut lines, &format!("{} looked at", proposal.model));
+        for step in proposal.looked.iter().take(8) {
+            lines.push((false, format!("· {}", tail(step, room as u16 - 2))));
+        }
+    }
+    let w = (room as u16 + 6).min(area.width);
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let panel = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    draw_panel(buf, panel, " Why the model proposes this ", " Enter keeps it · Esc closes ");
+    let base = Style::new().bg(PANEL_BG);
+    let (x0, right) = (panel.x + 3, panel.right() - 1);
+    for (at, (title, text)) in lines.iter().enumerate().take(h.saturating_sub(2) as usize) {
+        let style = match title {
+            true => base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD),
+            false => base,
+        };
+        put(buf, x0, panel.y + 1 + at as u16, right, text, style);
+    }
+}
+
+/// Coupe un texte en lignes qui tiennent dans la largeur, aux espaces.
+fn fold(text: &str, room: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() && (width(&line) + 1 + width(word)) as usize > room {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        out.push(line);
+    }
+    out
+}
+
 const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Navigation"),
     ("↑ ↓  j k", "Move the cursor; PgUp PgDn by a page; g G first / last line"),
-    ("← →  h l", "Move in the line; 0 $ ^ its ends; w b e by word"),
-    ("n N", "Next / previous conflict; the matches during a search"),
-    ("} {", "Next / previous change"),
+    ("← →  h l", "Move in the line; 0 $ ^ its ends; w b e by word, or a click"),
+    ("n N  } {", "Next / previous conflict · change; matches during a search"),
     ("Tab", "Next conflicted file; Shift+Tab: previous"),
     ("/", "Search the result; Esc leaves the search"),
     ("", ""),
     ("", "Merge"),
-    ("> <", "Take ours (left) / theirs (right); the other then adds up"),
+    ("> <", "Take ours / theirs, or click » «; the other then adds up"),
     ("Space", "Keep the result as it is: the conflict is settled"),
     ("m M", "Merge a simple conflict word to word / all of the file"),
     ("Ctrl+S", "Write the result to the file"),
     ("S", "Write it and stage the file (git add): conflict resolved"),
     ("R", "Read the conflicts again from git"),
     ("", ""),
-    ("", "Editing the result"),
+    ("", "Editing the result · Esc goes back to normal mode"),
     ("i a I A", "Insert at / after the cursor, at the line start / end"),
     ("o O  Enter", "Insert on a new line below / above; Enter: at the cursor"),
-    ("Esc", "Back to normal mode"),
     ("dd  x", "Delete the line / the character"),
     ("u  Ctrl+R", "Undo / redo"),
+    ("", ""),
+    ("", "Model"),
+    ("p  P", "Ask the model to resolve the conflict · P adds a note"),
+    ("Enter Esc", "Keep / refuse its proposal · e why · Tab another idea"),
     ("", ""),
     ("", "Other"),
     ("y  z", "Copy the line; wrap or cut the long lines"),
     ("? · q", "Show or hide this panel · quit, asking if a result waits"),
-    ("Click", "On » or «: take that side; in the result: put the cursor"),
-    ("Wheel", "Scroll"),
 ];
 
 #[cfg(test)]

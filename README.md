@@ -47,7 +47,7 @@ Drag the mouse over the code of a diff to select it: the text is copied to the c
 
 Press `H` in the graph to jump to the HEAD commit, without opening it.
 
-Press `z` to wrap the long lines instead of cutting them, in the graph and in the code of a diff; press it again to cut them.
+Press `z` to wrap the long lines instead of cutting them, in the graph and in the code of a diff; press it again to cut them. In the graph, the branches and tags of a commit also wrap onto the next rows rather than ending in a `+N`, so a commit that carries many of them shows them all.
 
 Press `b` for the branch commands: `b` `f` opens the list of branches, to pick with `Space` the ones the graph shows (`v` checks all or none, `/` searches the list, `Enter` applies); `b` `o` shows or hides the remote branches, `b` `O` shows the remote branches only; `b` `t` shows or hides the tags; `b` `h` opens the branch hierarchy.
 

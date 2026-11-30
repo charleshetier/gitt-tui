@@ -1029,6 +1029,51 @@ fn gitchange_works_before_the_first_commit() {
 }
 
 #[test]
+fn wrapping_also_wraps_the_labels() {
+    let dir = make_repo("labels-wrap");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    for n in 1..=3 {
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", &format!("Commit {n}")]);
+    }
+    let branches = ["alpha/une-branche", "beta/deux", "gamma/trois", "delta/quatre", "epsilon/cinq"];
+    for branch in branches {
+        git(&dir, &["branch", branch, "HEAD~1"]);
+    }
+    git(&dir, &["tag", "v9.9.9", "HEAD~1"]);
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+
+    use ratatui::buffer::Buffer;
+    let draw = |app: &mut App| -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let text = |buffer: &Buffer, y: u16| -> String { (0..100).map(|x| buffer[(x, y)].symbol()).collect() };
+
+    // Sans repli, ce qui dépasse est compté dans un « +N ».
+    let cut = draw(&mut app);
+    let row = text(&cut, 3);
+    assert!(row.contains("alpha/une-branche") && row.contains('+') && !row.contains("v9.9.9"), "{row}");
+    assert!(text(&cut, 4).contains("Commit 1"), "la ligne suivante suit aussitôt : {}", text(&cut, 4));
+
+    // Repliées, elles passent à la rangée suivante : on les voit toutes.
+    app.apply(Action::ToggleWrap);
+    let wrapped = draw(&mut app);
+    let (first, second) = (text(&wrapped, 3), text(&wrapped, 4));
+    let shown = format!("{first}{second}");
+    assert!(branches.iter().all(|name| shown.contains(name)) && shown.contains("v9.9.9"), "{shown}");
+    assert!(!shown.contains('+'), "{shown}");
+    // Le message du commit suit la dernière étiquette, sur sa rangée.
+    assert!(second.contains("Commit 2") && !first.contains("Commit 2"), "{second}");
+    // La rangée de plus porte le trait de la branche, mais ni hash ni auteur.
+    assert!(second.starts_with(" │") && !second.contains('·'), "{second}");
+    // Elle appartient à la même ligne du graphe que la rangée du dessus.
+    assert_eq!(app.hit.graph_rows[1], app.hit.graph_rows[2]);
+    assert_eq!(app.hit.graph_rows[3], 2);
+}
+
+#[test]
 fn w_wraps_long_lines() {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Position;

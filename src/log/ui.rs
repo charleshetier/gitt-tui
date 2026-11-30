@@ -313,8 +313,9 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
         let tint = oid.is_worktree().then_some(grey);
         let cells = app.store.cells(row);
         draw_graph_row(buf, area.x + 1, y, end, cells, graph_w as usize, (nodes, head), (lane_bg, tint));
-        // Branches qui descendent vers la ligne suivante : elles longent un message replié.
-        let below: Vec<Cell> = cells.iter().take(graph_w as usize).copied().collect();
+        // Branches qui descendent vers la ligne suivante : elles longent une ligne repliée.
+        let lanes: Vec<Cell> = cells.iter().take(graph_w as usize).copied().collect();
+        let below = Below { area, end, bottom, row_bg, cells: &lanes, lane_bg };
 
         let color = palette(app.store.color(row));
         let meta = app.meta(row);
@@ -343,25 +344,24 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
                 }
             }
 
-            let mut x = text_x;
+            // Trop étroit, rien ne se replie : le texte n'avancerait pas.
+            let wrapping = app.wrap && text_end.saturating_sub(text_x) >= 12;
+            let (mut x, mut rows) = (text_x, 1);
             if let Some(labels) = app.labels.get(&oid) {
-                x = draw_labels(buf, x, y, text_end, labels, color, app.plain, |label| app.shows(label));
+                let shows = |label: &Label| app.shows(label);
+                let (last_x, last_y) = draw_labels(buf, x, y, text_end, labels, color, app.plain, shows, wrapping.then_some(&below));
+                (x, rows) = (last_x, last_y - y + 1);
             }
-            // Trop étroit, le texte ne se replie pas : il n'avancerait pas.
-            if !app.wrap || text_end.saturating_sub(text_x) < 12 {
+            if !wrapping {
                 put(buf, x, y, text_end, &meta.subject, bright);
                 break 'line (1, true);
             }
             // Le message se poursuit sous lui-même ; les branches du graphe le longent.
             let (first, mut rest) = split_words(&meta.subject, text_end.saturating_sub(x));
-            put(buf, x, y, text_end, first, bright);
-            let mut rows = 1;
+            put(buf, x, y + rows - 1, text_end, first, bright);
             while !rest.is_empty() && y + rows < bottom {
                 let next = y + rows;
-                if let Some(bg) = row_bg {
-                    buf.set_style(Rect::new(area.x, next, area.width, 1), Style::new().bg(bg));
-                }
-                draw_graph_below(buf, area.x + 1, next, end, &below, lane_bg);
+                below.draw(buf, next);
                 let (part, more) = split_words(rest, text_end - text_x);
                 put(buf, text_x, next, text_end, part, bright);
                 rest = more;
@@ -377,6 +377,32 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
         y += rows;
     }
     (whole, selected_shown)
+}
+
+/// De quoi poursuivre une ligne du graphe sur la rangée du dessous : son fond,
+/// les branches qui la longent, et jusqu'où l'on peut descendre.
+struct Below<'a> {
+    area: Rect,
+    end: u16,
+    bottom: u16,
+    row_bg: Option<Color>,
+    cells: &'a [Cell],
+    lane_bg: Color,
+}
+
+impl Below<'_> {
+    /// Une rangée de plus pour la même ligne : son fond et les branches qui la longent.
+    fn draw(&self, buf: &mut Buffer, y: u16) {
+        if let Some(bg) = self.row_bg {
+            buf.set_style(Rect::new(self.area.x, y, self.area.width, 1), Style::new().bg(bg));
+        }
+        draw_graph_below(buf, self.area.x + 1, y, self.end, self.cells, self.lane_bg);
+    }
+
+    /// Il reste de la place sous la rangée `y`.
+    fn room(&self, y: u16) -> bool {
+        y + 1 < self.bottom
+    }
 }
 
 /// Sous la première rangée d'une ligne repliée : les branches qui descendent
@@ -429,44 +455,71 @@ fn label_texts(labels: &[Label], shows: impl Fn(&Label) -> bool) -> Vec<(String,
 /// rectangle, sans flèche ni espace entre les deux. La branche courante
 /// s'annonce comme dans `git log` : « HEAD → nom ». Un tag ne pointe rien : son
 /// cartouche est un simple rectangle, derrière son icône.
+///
+/// Les cartouches qui ne tiennent pas sur la rangée sont comptés dans un « +N »,
+/// à moins que les lignes ne soient repliées (`below`) : ils passent alors à la
+/// rangée suivante, pour qu'on les voie tous. Renvoie la colonne et la rangée où
+/// s'arrête le dernier.
 #[allow(clippy::too_many_arguments)]
 fn draw_labels(
     buf: &mut Buffer,
     mut x: u16,
-    y: u16,
+    mut y: u16,
     end: u16,
     labels: &[Label],
     color: Color,
     plain: bool,
     shows: impl Fn(&Label) -> bool,
-) -> u16 {
+    below: Option<&Below>,
+) -> (u16, u16) {
     let arrow = if plain { ARROW_PLAIN } else { ARROW };
     let labels = label_texts(labels, shows);
-    for (i, (name, label, joined)) in labels.iter().enumerate() {
-        let name: String = if name.chars().count() > 32 {
-            name.chars().take(31).chain(['…']).collect()
-        } else {
-            name.clone()
-        };
-        // HEAD détaché porte déjà ce nom : git n'admet pas de branche « HEAD ».
-        let name = if label.is_head && name != "HEAD" { format!("HEAD → {name}") } else { name };
-        let remaining = labels.len() - i;
+    // Nom affiché de chaque cartouche, et sa largeur sans l'espace qui le suit.
+    let shown: Vec<(String, &Label, bool, u16)> = labels
+        .iter()
+        .map(|(name, label, joined)| {
+            let name: String = if name.chars().count() > 32 {
+                name.chars().take(31).chain(['…']).collect()
+            } else {
+                name.clone()
+            };
+            // HEAD détaché porte déjà ce nom : git n'admet pas de branche « HEAD ».
+            let name = if label.is_head && name != "HEAD" { format!("HEAD → {name}") } else { name };
+            // Flèche (sauf accolée) et marges du nom ; un tag porte son icône et
+            // l'espace qui l'en sépare, mais aucune flèche.
+            let chrome = match (*joined, label.kind == RefKind::Tag) {
+                (true, _) => 2,
+                (false, false) => 3,
+                (false, true) => 4,
+            };
+            let room = width(&name) + chrome;
+            (name, *label, *joined, room)
+        })
+        .collect();
+    let start = x;
+    let mut i = 0;
+    while let Some((name, label, joined, _)) = shown.get(i) {
+        // Un cartouche et la jumelle qui s'y accole ne se séparent pas.
+        let group = 1 + shown[i + 1..].iter().take_while(|next| next.2).count();
+        let needed: u16 = shown[i..i + group].iter().map(|part| part.3).sum::<u16>() + 1;
+        let remaining = shown.len() - i;
+        let wraps = below.is_some_and(|below| below.room(y));
         // Place gardée pour le compteur « +N » des étiquettes non affichées.
-        let reserve = if remaining > 1 { 4 } else { 0 };
-        let tag = label.kind == RefKind::Tag;
-        // Flèche (sauf accolée), marges du nom, espace qui suit ; un tag porte
-        // son icône et l'espace qui l'en sépare, mais aucune flèche.
-        let chrome = match (*joined, tag) {
-            (true, _) => 3,
-            (false, false) => 4,
-            (false, true) => 5,
-        };
-        if x + width(&name) + chrome + reserve > end {
-            // Le cartouche précédent attendait sa jumelle : l'espace lui revient.
-            x += u16::from(*joined);
-            x = put(buf, x, y, end, &format!("+{remaining}"), Style::new().fg(DIM)) + 1;
-            break;
+        let reserve = if remaining > 1 && !wraps { 4 } else { 0 };
+        if x + needed + reserve > end {
+            // Une rangée de plus ; sur une rangée vierge, le cartouche passe quand même.
+            if let (true, Some(context)) = (wraps && x > start, below) {
+                y += 1;
+                context.draw(buf, y);
+                x = start;
+                continue;
+            }
+            if !wraps {
+                x = put(buf, x, y, end, &format!("+{remaining}"), Style::new().fg(DIM)) + 1;
+                break;
+            }
         }
+        let tag = label.kind == RefKind::Tag;
         let (bg, fg) = match label.kind {
             RefKind::Local => (color, Color::Black),
             RefKind::Remote => (REMOTE_BG, color),
@@ -484,11 +537,12 @@ fn draw_labels(
         }
         x = put(buf, x, y, end, &format!(" {name} "), style);
         // Pas d'espace avant une étiquette accolée.
-        if !labels.get(i + 1).is_some_and(|next| next.2) {
+        if !shown.get(i + 1).is_some_and(|next| next.2) {
             x += 1;
         }
+        i += 1;
     }
-    x
+    (x, y)
 }
 
 fn draw_pane_header(buf: &mut Buffer, app: &mut App, area: Rect) {
@@ -1082,7 +1136,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("b o · b O", "Hide the remote branches (origin) · show only them"),
 
     ("s", "Search: c hash, m message, f file, h +h -h hunk"),
-    ("S · z · R", "Commit style · wrap the long lines · refresh"),
+    ("S · z · R", "Commit style · wrap the lines and the labels · refresh"),
     ("? · Ctrl+C", "Show or hide this panel · quit"),
     ("", ""),
     ("", "Mouse"),

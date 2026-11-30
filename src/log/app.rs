@@ -669,6 +669,11 @@ impl App {
         self.flash.text()
     }
 
+    /// Un mot à l'ouverture : ce que la configuration n'a pas pu lire.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.set_flash(text);
+    }
+
     fn set_flash(&mut self, text: impl Into<String>) {
         self.flash.set(text);
     }

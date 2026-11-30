@@ -1,4 +1,4 @@
-//! Une suite d'outils git pour le terminal, bâtie sur un tronc commun.
+//! `gitt` : une suite d'outils git pour le terminal, bâtie sur un tronc commun.
 //!
 //! - `kit` : ce que tous les outils partagent. Le terminal et sa boucle
 //!   d'événements, le socle git, les briques de dessin, la coloration syntaxique
@@ -17,3 +17,5 @@ mod merge;
 
 pub use cli::launch;
 pub use kit::Tool;
+/// La configuration facultative de l'utilisateur, lue au démarrage.
+pub use kit::config;

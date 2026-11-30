@@ -1,8 +1,8 @@
 [package]
-name = "gitlogs-tui"
+name = "gitt-tui"
 version = "0.1.0"
 edition = "2024"
-description = "Outils git pour le terminal : gitlog (graphe interactif), gitchange (modifications non commitées), gitmerge (conflits sur trois colonnes)"
+description = "gitt, des outils git pour le terminal : gitlog (graphe interactif), gitchange (modifications non commitées), gitmerge (conflits sur trois colonnes)"
 
 # Le tronc commun est la bibliothèque ; chaque outil de la suite est un binaire.
 [[bin]]
@@ -21,6 +21,7 @@ path = "src/bin/gitmerge.rs"
 anyhow = "1"
 arboard = { version = "3.7", default-features = false }
 ratatui = "0.30"
+serde_json = "1"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 

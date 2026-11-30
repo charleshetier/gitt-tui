@@ -8,6 +8,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
+use crate::kit::config::config;
 use crate::kit::term::Screen;
 use crate::log::app::{Action, App};
 use crate::log::ui;
@@ -41,6 +42,31 @@ impl Screen for App {
     }
 }
 
+/// Actions de `gitlog` et de `gitchange`, avec la touche d'origine de chacune.
+/// Un fichier de configuration peut les déplacer ; les touches de déplacement
+/// (flèches, Entrée, Échap, les chiffres des niveaux) ne bougent pas.
+pub const BINDINGS: &[(&str, &str)] = &[
+    ("quit", "q"),
+    ("up", "k"),
+    ("down", "j"),
+    ("top", "g"),
+    ("bottom", "G"),
+    ("left", "h"),
+    ("right", "l"),
+    ("head", "H"),
+    ("wrap", "z"),
+    ("branches", "b"),
+    ("search", "s"),
+    ("find", "/"),
+    ("nodes", "S"),
+    ("refresh", "R"),
+    ("root", "r"),
+    ("copy", "y"),
+    ("next", "n"),
+    ("previous", "N"),
+    ("help", "?"),
+];
+
 pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return (key.code == KeyCode::Char('c')).then_some(Action::Quit);
@@ -71,6 +97,9 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
             _ => return None,
         });
     }
+    // Les touches redéfinies se lisent comme celles d'origine : la répartition
+    // qui suit reste celle de l'outil.
+    let key = config().keys(app.tool).read(key)?;
     Some(match key.code {
         KeyCode::Char('q') => Action::Back { quit: true },
         KeyCode::Esc => Action::Back { quit: false },

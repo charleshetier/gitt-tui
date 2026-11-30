@@ -362,6 +362,11 @@ impl App {
         Ok(app)
     }
 
+    /// Un mot à l'ouverture : ce que la configuration n'a pas pu lire.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.flash.set(text);
+    }
+
     pub fn flash(&self) -> Option<&str> {
         self.flash.text()
     }

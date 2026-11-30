@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use gitlogs_tui::{Tool, launch};
+use gitt_tui::{Tool, launch};
 
 fn main() -> ExitCode {
     launch(Tool::Log)

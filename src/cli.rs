@@ -10,6 +10,7 @@ use crate::kit::Tool;
 use crate::kit::git::Repo;
 use crate::kit::term;
 use crate::log::app::App;
+use crate::kit::config::config;
 use crate::log::keys;
 use crate::merge;
 
@@ -24,6 +25,11 @@ Usage: gitlog [OPTIONS] [PATH]
   --no-syntax  diffs without syntax highlighting (it needs a 24-bit terminal)
   --dump N     print the first N rows of the graph as text, without the interface
   -h, --help   show this help
+
+Configuration (optional, and shared by the three tools):
+  ~/.config/gitt/ on Linux and macOS, %APPDATA%\\gitt\\ on Windows
+  keys.json shortcuts · theme.json syntax colours · providers.json AI models
+  GITT_CONFIG names another folder
 
 Keys: ↑↓ j k move · Enter open · q or Esc go back · 1 2 3 level
       y copy the commit hash, the path of a file or the name of a branch
@@ -53,6 +59,8 @@ Usage: gitchange [OPTIONS] [PATH]
   --no-syntax  diffs without syntax highlighting (it needs a 24-bit terminal)
   -h, --help   show this help
 
+Configuration: see gitlog --help
+
 Keys: ↑↓ j k move · Enter open · Esc go back · q go back, quit from the list · 1 2 3 level
       y copy the path of the file under the cursor
       drag the mouse over a diff to select code: it is copied on release
@@ -73,6 +81,8 @@ Usage: gitmerge [OPTIONS] [PATH]
                (also: environment variable GITLOG_PLAIN=1)
   --no-syntax  code without syntax highlighting (it needs a 24-bit terminal)
   -h, --help   show this help
+
+Configuration: see gitlog --help
 
 Three columns: ours on the left, theirs on the right, the result in the middle.
 The changes of one side only are already in the result; a conflict waits. In a
@@ -148,12 +158,17 @@ fn run(tool: Tool) -> Result<()> {
         return Ok(());
     };
     let repo = Repo::open(&args.dir)?;
+    // Ce que la configuration n'a pas pu lire se dit à l'ouverture, sans arrêter l'outil.
+    let note = config().first_note();
     match tool {
         Tool::Log | Tool::Changes => {
             let mut app = App::open(repo, args.plain, tool)?;
             app.syntax = args.syntax;
             if let Some(rows) = args.dump {
                 return keys::dump(&mut app, rows);
+            }
+            if let Some(note) = note {
+                app.note(note);
             }
             term::run(&mut app)
         }
@@ -163,6 +178,9 @@ fn run(tool: Tool) -> Result<()> {
             if app.files.is_empty() {
                 println!("No conflicted file in {}.", app.repo.name);
                 return Ok(());
+            }
+            if let Some(note) = note {
+                app.note(note);
             }
             term::run(&mut app)
         }

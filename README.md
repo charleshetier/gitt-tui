@@ -1,6 +1,6 @@
-# gitlog
+# gitt
 
-Git tools for the terminal, built on one shared core:
+Git tools for the terminal, built on one shared core. The suite is named `gitt`, and each tool is a command of its own:
 
 - `gitlog`: an interactive git graph. Browse the history of every branch, open a commit to see its files, then the diff of a file.
 - `gitchange`: the changes that are not committed yet. It opens straight on the list of changed files, then the diff of a file, then the whole file: the same views as `gitlog`, without the graph.
@@ -13,14 +13,14 @@ You need [Rust](https://rustup.rs) 1.88 or newer and `git` on your `PATH`.
 Straight from GitHub:
 
 ```sh
-cargo install --git https://github.com/charleshetier/gitlog-tui
+cargo install --git https://github.com/charleshetier/gitt-tui
 ```
 
 Or from a local clone:
 
 ```sh
-git clone https://github.com/charleshetier/gitlog-tui
-cd gitlog-tui
+git clone https://github.com/charleshetier/gitt-tui
+cd gitt-tui
 cargo install --path .
 ```
 
@@ -83,3 +83,75 @@ The icons expect a [Nerd Font](https://www.nerdfonts.com). Without one, use `--p
 Code is syntax highlighted on terminals with 24-bit colours: always on Windows, elsewhere when `COLORTERM` is `truecolor` or `24bit`. Use `--no-syntax` to turn it off.
 
 The branch hierarchy view (`b` `h`) needs git 2.41 or newer.
+
+## Configuration
+
+Everything below is optional: without a single file, the tools behave exactly as above. They read their configuration from one folder, shared by the three of them:
+
+| | |
+|---|---|
+| Linux, macOS | `$XDG_CONFIG_HOME/gitt/`, or `~/.config/gitt/` |
+| Windows | `%APPDATA%\gitt\` |
+| anywhere | the folder named by `GITT_CONFIG`, which wins over both |
+
+The files are JSON, and accept `//` and `/* */` comments, as `opencode` and VS Code do. A file that cannot be read is reported in the message line when the tool opens, and the others are read all the same.
+
+### keys.json — the shortcuts
+
+A section per tool, plus `all` for the three of them at once; a tool's own section wins over `all`.
+
+```jsonc
+{
+  // z wraps the long lines by default: w did, once
+  "all":      { "wrap": "w" },
+  "gitlog":   { "head": "ctrl+g", "copy": "c" },
+  "gitmerge": { "keep": "k", "merge": "ctrl+m" }
+}
+```
+
+A key is a single character (`w`, `?`, `G` — the case is the one you write), or a name: `space`, `esc`, `enter`, `tab`, `backtab`, `backspace`, `delete`, `home`, `end`, `pgup`, `pgdn`, `up`, `down`, `left`, `right`, `f1` to `f12`. Prefix it with `ctrl+` or `alt+` to hold a modifier.
+
+The action names are those of `gitlog` and `gitchange`:
+
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `next` `previous` `help`
+
+and those of `gitmerge`, the keys of its editor included:
+
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo`
+
+An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
+
+### theme.json — the colours of the code
+
+A colour per scope selector, in the names of the Sublime Text grammars that syntect uses. Your rules are read before the built-in Dark+ ones and win over them at equal precision, so `comment` is enough to recolour every comment; a rule of the theme that is more precise still holds where it applies. A selector written exactly as one of the built-in rules replaces it.
+
+```jsonc
+{
+  "comment": "#7f9f7f",
+  "keyword, storage": "#569cd6",
+  "entity.name.function": "#dcdcaa"
+}
+```
+
+Code that no rule tints keeps the text colour of your terminal, so that it matches the rest of the interface; change it in your terminal, not here.
+
+### providers.json — the AI models
+
+Read, and nothing uses it yet: the file is there so a tool of the suite can find your models the day one needs them. The format is the one of [opencode](https://opencode.ai), so its own `opencode.json` can be copied here as it is.
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "lmstudio": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LM Studio",
+      "options": { "baseURL": "http://127.0.0.1:1222/v1" },
+      "models": { "deepseek-r1-0528-qwen3-8b": { "name": "DeepSeek R1" } }
+    }
+  },
+  "model": "lmstudio/deepseek-r1-0528-qwen3-8b"
+}
+```
+
+The `provider` entries and the default `model` are parsed; `options.apiKey` is kept as written, `{env:…}` included, and nothing is resolved or sent anywhere.

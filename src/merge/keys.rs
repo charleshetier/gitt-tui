@@ -5,6 +5,8 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
+use crate::kit::Tool;
+use crate::kit::config::config;
 use crate::kit::edit::{Edit, Entry, Mode, Read, held};
 use crate::kit::term::Screen;
 use crate::merge::app::{Action, App};
@@ -44,6 +46,49 @@ impl Screen for App {
     }
 }
 
+/// Actions de `gitmerge` et leur touche d'origine, celles de l'édition du
+/// résultat comprises. En mode insertion les touches s'écrivent : rien n'y est
+/// déplacé.
+pub const BINDINGS: &[(&str, &str)] = &[
+    ("quit", "q"),
+    ("up", "k"),
+    ("down", "j"),
+    ("top", "g"),
+    ("bottom", "G"),
+    ("next-conflict", "n"),
+    ("previous-conflict", "N"),
+    ("next-change", "}"),
+    ("previous-change", "{"),
+    ("take-ours", ">"),
+    ("take-theirs", "<"),
+    ("keep", "space"),
+    ("merge", "m"),
+    ("merge-all", "M"),
+    ("stage", "S"),
+    ("refresh", "R"),
+    ("wrap", "z"),
+    ("copy", "y"),
+    ("find", "/"),
+    ("help", "?"),
+    ("left", "h"),
+    ("right", "l"),
+    ("line-start", "0"),
+    ("line-end", "$"),
+    ("first-word", "^"),
+    ("word-next", "w"),
+    ("word-previous", "b"),
+    ("word-end", "e"),
+    ("insert", "i"),
+    ("append", "a"),
+    ("insert-line-start", "I"),
+    ("append-line-end", "A"),
+    ("open-below", "o"),
+    ("open-above", "O"),
+    ("delete-char", "x"),
+    ("delete-line", "d"),
+    ("undo", "u"),
+];
+
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let (ctrl, alt) = held(key);
     if ctrl && key.code == KeyCode::Char('c') {
@@ -68,6 +113,13 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     if ctrl && key.code == KeyCode::Char('s') {
         return Some(Action::Save);
     }
+    // En mode normal, les touches sont des commandes : celles qu'on a
+    // redéfinies se lisent comme celles d'origine. En insertion, elles
+    // s'écrivent, et rien ne les déplace.
+    let key = match app.mode {
+        Mode::Normal => config().keys(Tool::Merge).read(key)?,
+        Mode::Insert => key,
+    };
     match app.keys.read(app.mode, key) {
         Read::Edit(edit) => return Some(Action::Edit(edit)),
         Read::Wait => return Some(Action::Redraw),

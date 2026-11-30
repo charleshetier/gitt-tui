@@ -66,7 +66,7 @@ The three columns are aligned block by block. A change made by one side only is 
 - `Space` keeps the result as it is, and the conflict is settled.
 - `n` and `N` jump to the next and previous conflict, `}` and `{` to the next and previous change, conflict or not.
 
-Inside a conflict, the colour marks only what each side changed, not the whole block: a line a side left untouched keeps the background of an ordinary line, and within a changed line the differing words wear a stronger shade. A conflict can span many lines while each side only touched two of them, and this is how you see which.
+Inside a conflict, the colour comes in three shades: the whole block wears the first, so you see where it begins and ends; a line a side actually changed wears the second; and within such a line, the words that differ wear the third. A conflict can span thirty lines while each side only touched two of them, and this is how you see which. The middle column keeps the shade of the block until you settle the conflict, since the result holds the common ancestor and has changed nothing of its own.
 
 The result is edited as in vi. The keys are commands in normal mode; `i`, `a`, `I`, `A`, `o`, `O` or `Enter` switch to insert mode, where they are typed, and `Esc` comes back. `h` `l`, `w` `b` `e`, `0` `$` `^` move in the line, `x` deletes a character, `dd` a line, `u` undoes and `Ctrl+R` redoes, block choices included.
 

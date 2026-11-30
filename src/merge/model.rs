@@ -465,26 +465,14 @@ impl Doc {
     }
 
     /// Ce qu'une colonne d'un bloc a changé par rapport à la base. Tant que le
-    /// résultat porte encore la base, ce sont les lignes de la base qu'un côté
-    /// au moins a touchées : c'est là que les deux s'opposent.
+    /// résultat porte la base, il n'a donc rien changé : c'est aux deux côtés de
+    /// montrer ce qu'ils proposent.
     pub fn touched(&self, seg: usize, side: Option<Side>) -> Touched {
         let Some(segment) = self.segs.get(seg) else { return Touched::default() };
         let lines = self.column(seg, side);
         let mut out = Touched { lines: vec![false; lines.len()], facing: vec![None; lines.len()] };
         // Un passage commun n'a pas de base à lui : il n'a rien changé.
         if segment.kind == Kind::Equal {
-            return out;
-        }
-        if side.is_none() && segment.lines == segment.base {
-            for side in [Side::Left, Side::Right] {
-                for (in_base, _) in changes(&segment.base, self.column(seg, Some(side))) {
-                    for line in in_base {
-                        if let Some(mark) = out.lines.get_mut(line) {
-                            *mark = true;
-                        }
-                    }
-                }
-            }
             return out;
         }
         for (in_base, in_side) in changes(&segment.base, lines) {
@@ -1259,8 +1247,8 @@ mod tests {
         assert_eq!(left.lines, [true, false]);
         assert_eq!(right.lines, [false, true]);
         assert_eq!((left.facing, right.facing), (vec![Some(0), None], vec![None, Some(1)]));
-        // Tant qu'il attend, le résultat porte la base : ses lignes en jeu sont celles des côtés.
-        assert_eq!(doc.touched(1, None).lines, [true, true]);
+        // Tant qu'il attend, le résultat porte la base : il n'a rien changé lui-même.
+        assert_eq!(doc.touched(1, None).lines, [false, false]);
         // Un côté pris, le résultat se compare à la base comme les autres.
         assert!(doc.take(1, Side::Left));
         assert_eq!(doc.touched(1, None).lines, [true, false]);

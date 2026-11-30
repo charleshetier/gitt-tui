@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::kit::edit::{self, Mode};
 use crate::kit::paint::{
-    ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SYNTAX_TONES, TONES, Tones, VOID_BG, draw_find_bar,
+    ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
     draw_flash, draw_help, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
@@ -18,10 +18,22 @@ use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
 const IGNORED_BG: Color = Color::Indexed(238);
+const IGNORED_LINE: Color = Color::Indexed(241);
+const IGNORED_WORD: Color = Color::Indexed(244);
 /// Fond d'un conflit qui se fusionne mot à mot : ni rouge, puisqu'il n'y a rien à
 /// décider, ni vert, puisque rien n'est encore fait.
 const SIMPLE_BG: Color = Color::Indexed(58);
 const SIMPLE_SYNTAX_BG: Color = Color::Rgb(66, 50, 0);
+const SIMPLE_LINE: Color = Color::Indexed(100);
+const SIMPLE_LINE_SYNTAX: Color = Color::Rgb(104, 80, 0);
+const SIMPLE_WORD: Color = Color::Indexed(142);
+const SIMPLE_WORD_SYNTAX: Color = Color::Rgb(142, 110, 0);
+/// Troisième teinte d'un conflit, celle des mots qui diffèrent : la palette de
+/// la suite en donne deux, le bloc et la ligne, il manquait celle-ci.
+const WORD_DEL: Color = Color::Indexed(124);
+const WORD_DEL_SYNTAX: Color = Color::Rgb(176, 0, 14);
+const WORD_ADD: Color = Color::Indexed(34);
+const WORD_ADD_SYNTAX: Color = Color::Rgb(0, 124, 0);
 /// Fond d'un passage du résultat retouché à la main. Sous la coloration
 /// syntaxique il est plus sombre, comme les autres fonds, mais reste bleu une
 /// fois ramené à 256 couleurs.
@@ -173,16 +185,42 @@ struct View {
 /// Fonds des blocs, selon que la coloration syntaxique est active.
 #[derive(Clone, Copy)]
 struct Palette {
-    tones: Tones,
+    pending: Ladder,
+    simple: Ladder,
+    taken: Ladder,
+    dropped: Ladder,
     manual: Color,
-    simple: Color,
+}
+
+/// Les trois niveaux d'une teinte : le bloc tout entier, la ligne qu'un côté a
+/// changée, et les mots qui y diffèrent. Le bloc reste ainsi visible d'un bout à
+/// l'autre, et l'œil va à ce qui a bougé.
+#[derive(Clone, Copy)]
+struct Ladder {
+    block: Color,
+    line: Color,
+    word: Color,
 }
 
 impl Palette {
     fn new(syntax: bool) -> Palette {
+        let tones = if syntax { SYNTAX_TONES } else { TONES };
+        let dropped = Ladder { block: IGNORED_BG, line: IGNORED_LINE, word: IGNORED_WORD };
         match syntax {
-            true => Palette { tones: SYNTAX_TONES, manual: MANUAL_SYNTAX_BG, simple: SIMPLE_SYNTAX_BG },
-            false => Palette { tones: TONES, manual: MANUAL_BG, simple: SIMPLE_BG },
+            true => Palette {
+                pending: Ladder { block: tones.del, line: tones.del_mark, word: WORD_DEL_SYNTAX },
+                simple: Ladder { block: SIMPLE_SYNTAX_BG, line: SIMPLE_LINE_SYNTAX, word: SIMPLE_WORD_SYNTAX },
+                taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD_SYNTAX },
+                dropped,
+                manual: MANUAL_SYNTAX_BG,
+            },
+            false => Palette {
+                pending: Ladder { block: tones.del, line: tones.del_mark, word: WORD_DEL },
+                simple: Ladder { block: SIMPLE_BG, line: SIMPLE_LINE, word: SIMPLE_WORD },
+                taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD },
+                dropped,
+                manual: MANUAL_BG,
+            },
         }
     }
 }
@@ -196,29 +234,28 @@ enum Column {
 
 /// Fond d'une ligne dans une colonne, et fond des mots qui y diffèrent : rouge
 /// tant que le conflit attend, ocre s'il se fusionne mot à mot, vert pour ce qui
-/// est pris, gris pour ce qui est écarté. Dans un conflit, une ligne que cette
-/// colonne n'a pas changée reste sans fond : la couleur ne marque que ce qui
-/// diffère de la base, et non le bloc entier.
+/// est pris, gris pour ce qui est écarté. Le bloc entier porte sa teinte, pour
+/// qu'on voie où il commence et où il finit ; dans un conflit, la ligne que cette
+/// colonne a changée monte d'un ton, et les mots qui y diffèrent d'un ton encore.
 fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool, touched: bool) -> Option<(Color, Color)> {
-    let tones = palette.tones;
-    let pending = if simple { (palette.simple, tones.del_mark) } else { (tones.del, tones.del_mark) };
-    if seg.kind == Kind::Conflict && !touched {
-        return None;
-    }
+    // Hors d'un conflit, tout le bloc est le changement : il n'y a rien à détacher.
+    let level = |ladder: Ladder| match seg.kind == Kind::Conflict && touched {
+        true => (ladder.line, ladder.word),
+        false => (ladder.block, ladder.block),
+    };
+    let pending = level(if simple { palette.simple } else { palette.pending });
     match column {
         Column::Side(side) => seg.changed(side).then(|| match seg.state(side) {
             State::Pending => pending,
-            State::Applied => (tones.add, tones.add_mark),
-            State::Ignored => (IGNORED_BG, IGNORED_BG),
+            State::Applied => level(palette.taken),
+            State::Ignored => level(palette.dropped),
         }),
         Column::Result => match seg.kind {
             Kind::Equal => None,
             Kind::Manual => Some((palette.manual, palette.manual)),
             _ if seg.pending() => Some(pending),
-            _ if [Side::Left, Side::Right].iter().any(|&side| seg.changed(side) && seg.state(side) == State::Applied) => {
-                Some((tones.add, tones.add_mark))
-            }
-            _ => Some((IGNORED_BG, IGNORED_BG)),
+            _ if [Side::Left, Side::Right].iter().any(|&side| seg.changed(side) && seg.state(side) == State::Applied) => Some(level(palette.taken)),
+            _ => Some(level(palette.dropped)),
         },
     }
 }

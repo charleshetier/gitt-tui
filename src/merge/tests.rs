@@ -444,19 +444,19 @@ fn a_conflict_colours_only_what_each_side_changed() {
     let bg = |y: u16, x: u16| buffer[(x, y)].bg;
     let first = (0..height).find(|&y| text(y, left.clone()).contains("TWO")).expect("la ligne changée par notre côté");
 
-    // Le bloc fait deux rangées, et chaque côté n'en a changé qu'une : la
-    // couleur ne marque que celle-là.
-    assert_ne!(bg(first, at(first, left.clone(), "TWO")), Color::Reset);
-    assert_eq!(bg(first, at(first, right.clone(), "two")), Color::Reset);
+    // Le bloc fait deux rangées, et chaque côté n'en a changé qu'une. Les trois
+    // teintes se distinguent : le bloc, la ligne changée, les mots qui diffèrent.
     let second = first + 1;
-    assert_eq!(bg(second, at(second, left.clone(), "three")), Color::Reset);
-    assert_ne!(bg(second, at(second, right.clone(), "THREE")), Color::Reset);
-
-    // Dans une ligne changée, les mots qui diffèrent portent une teinte plus forte.
+    let block = bg(first, at(first, right.clone(), "two"));
+    let line = bg(second, at(second, right.clone(), "here"));
     let word = bg(second, at(second, right.clone(), "THREE"));
-    let rest = bg(second, at(second, right.clone(), "here"));
-    assert_ne!(word, rest);
-    assert_ne!(rest, Color::Reset);
+    assert_eq!(block, bg(second, at(second, left.clone(), "three")), "la ligne qu'un côté n'a pas touchée garde le ton du bloc");
+    assert_eq!(line, bg(first, at(first, left.clone(), "here")), "la ligne changée monte d'un ton");
+    assert_eq!(word, bg(first, at(first, left.clone(), "TWO")), "et le mot qui diffère encore d'un ton");
+    assert_eq!(3, [block, line, word].iter().collect::<std::collections::HashSet<_>>().len(), "{block:?} {line:?} {word:?}");
+    // Hors du bloc, aucune teinte.
+    let outside = (0..height).find(|&y| text(y, left.clone()).contains("one")).expect("une ligne commune");
+    assert_eq!(bg(outside, at(outside, left.clone(), "one")), Color::Reset);
 
     // Une fois un côté pris, le bloc est réglé et le résultat porte sa couleur.
     press(&mut app, "<");

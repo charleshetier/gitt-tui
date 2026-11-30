@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEvent, KeyEventKind, MouseEvent};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
@@ -28,6 +29,12 @@ pub trait Screen {
     /// Un geste de souris ; vrai s'il a eu un effet.
     fn on_mouse(&mut self, mouse: MouseEvent) -> bool;
     fn draw(&mut self, frame: &mut Frame);
+    /// L'écran écrit du texte : son curseur est une barre, posée entre deux
+    /// caractères, et non le pavé des terminaux. L'écran pose le curseur
+    /// lui-même, en se dessinant ; sans cela le terminal n'en montre aucun.
+    fn caret_bar(&self) -> bool {
+        false
+    }
     fn should_quit(&self) -> bool;
 }
 
@@ -53,16 +60,23 @@ fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), SetCursorStyle::DefaultUserShape, DisableMouseCapture, LeaveAlternateScreen);
 }
 
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, screen: &mut dyn Screen) -> Result<()> {
     let mut dirty = true;
+    let mut bar = false;
     loop {
         dirty |= screen.tick();
         if dirty {
             terminal.draw(|frame| screen.draw(frame))?;
             dirty = false;
+            // La forme du curseur ne s'envoie qu'à son changement.
+            if screen.caret_bar() != bar {
+                bar = !bar;
+                let shape = if bar { SetCursorStyle::BlinkingBar } else { SetCursorStyle::DefaultUserShape };
+                execute!(io::stdout(), shape)?;
+            }
         }
         if screen.should_quit() {
             return Ok(());

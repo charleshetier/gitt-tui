@@ -35,6 +35,10 @@ impl Screen for App {
         ui::draw(frame, self);
     }
 
+    fn caret_bar(&self) -> bool {
+        self.mode == Mode::Insert && self.prompt.is_none() && !self.help && self.confirm.is_none()
+    }
+
     fn should_quit(&self) -> bool {
         self.should_quit
     }

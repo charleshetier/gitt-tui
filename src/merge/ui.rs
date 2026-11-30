@@ -80,26 +80,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_rule(buf, app, cols, Rect::new(area.x, area.y + 1, area.width, 1));
 
     let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax };
-    let message = match app.files.get_mut(app.current).map(|file| &mut file.state) {
+    // Le fichier ouvert, ou ce qui tient lieu de document : un refus, ou la fin.
+    let (message, caret) = match app.files.get_mut(app.current).map(|file| &mut file.state) {
         Some(FileState::Open(sheet)) => {
-            let (lines, wrap, code_x) = draw_sheet(buf, sheet, body, cols, view);
+            let drawn = draw_sheet(buf, sheet, body, cols, view);
             app.page = body.height as usize;
-            let (left_gutter, right_gutter, code) = (cols.left_gutter, cols.right_gutter, (code_x, cols.mid.1));
-            app.hit = HitMap { body, lines, left_gutter, right_gutter, code, wrap, ..app.hit.clone() };
-            None
+            let (left_gutter, right_gutter, code) = (cols.left_gutter, cols.right_gutter, (drawn.code_x, cols.mid.1));
+            let wrap = drawn.wrap;
+            app.hit = HitMap { body, lines: drawn.lines, left_gutter, right_gutter, code, wrap, ..app.hit.clone() };
+            (Vec::new(), drawn.caret)
         }
-        Some(FileState::Refused(why)) => Some(vec![
-            format!("This conflict cannot be resolved here: {why}."),
-            "Settle it with git (git add, git rm), then press R to read the conflicts again.".to_string(),
-        ]),
-        Some(FileState::Unread) => None,
-        None => Some(vec!["No conflicted file left.".to_string(), "q quits.".to_string()]),
+        Some(FileState::Refused(why)) => (
+            vec![
+                format!("This conflict cannot be resolved here: {why}."),
+                "Settle it with git (git add, git rm), then press R to read the conflicts again.".to_string(),
+            ],
+            None,
+        ),
+        Some(FileState::Unread) => (Vec::new(), None),
+        None => (vec!["No conflicted file left.".to_string(), "q quits.".to_string()], None),
     };
-    if let Some(message) = message {
-        for (i, text) in message.iter().enumerate() {
-            let style = if i == 0 { Style::new().add_modifier(Modifier::BOLD) } else { Style::new().fg(DIM) };
-            put(buf, body.x + 2, body.y + 1 + i as u16, body.right() - 1, text, style);
-        }
+    for (line, text) in message.iter().enumerate() {
+        let style = if line == 0 { Style::new().add_modifier(Modifier::BOLD) } else { Style::new().fg(DIM) };
+        put(buf, body.x + 2, body.y + 1 + line as u16, body.right() - 1, text, style);
     }
     draw_status(buf, app, Rect::new(area.x, area.bottom() - 1, area.width, 1));
     // Une question ou une saisie occupent la ligne d'état : aucun message ne les recouvre.
@@ -108,6 +111,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.help {
         draw_help(buf, area, SHORTCUTS);
+    }
+    // Le curseur du terminal se pose en dernier, et seulement quand rien ne
+    // recouvre le document : sinon le terminal n'en montre aucun.
+    let busy = app.help || app.confirm.is_some() || app.prompt.is_some();
+    if let Some(at) = caret.filter(|_| !busy) {
+        frame.set_cursor_position(at);
     }
 }
 
@@ -299,10 +308,21 @@ fn draw_cell(
     put_tinted(buf, (code_x, y, end), text, tints, skip, (marks, bg.map_or(Color::Reset, |(_, mark)| mark)));
 }
 
-/// Dessine le document ; renvoie, pour chaque ligne du corps, la rangée montrée
-/// et le rang de la ligne d'écran dans cette rangée, puis si le code est replié
-/// et la colonne où commence celui du résultat.
-fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, view: View) -> (Vec<(usize, usize)>, bool, u16) {
+/// Ce que le dessin du document apprend à l'écran.
+struct Drawn {
+    /// Pour chaque ligne du corps : la rangée montrée, et le rang de la ligne
+    /// d'écran dans cette rangée.
+    lines: Vec<(usize, usize)>,
+    /// Le code est replié.
+    wrap: bool,
+    /// Colonne où commence le code du résultat.
+    code_x: u16,
+    /// Où poser le curseur du terminal, quand c'est à lui de le montrer.
+    caret: Option<(u16, u16)>,
+}
+
+/// Dessine le document.
+fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, view: View) -> Drawn {
     let most = sheet.doc.ours.len().max(sheet.doc.theirs.len()).max(sheet.doc.lines().count());
     let num_w = most.to_string().len().max(3) as u16;
     // Dans chaque colonne : le numéro de ligne, une espace, puis le code.
@@ -394,6 +414,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
     let current_seg = sheet.pos().seg;
     let (mut y, bottom) = (body.y, body.bottom());
     let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut caret = None;
     for row in &shown {
         if y >= bottom {
             break;
@@ -458,14 +479,18 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 }
                 None => draw_cell(buf, (cols.mid.0, mid_x, cols.mid.1), y, None, None, &[], (0, part)),
             }
-            // Le curseur : un pavé, d'une autre teinte en insertion.
+            // Le curseur : un pavé peint sur le caractère en mode normal ; en
+            // insertion, c'est celui du terminal, une barre posée là où le
+            // caractère s'écrira.
             let cursor_part = if wrap { cursor_cell / mid_room.max(1) } else { 0 };
             if on_cursor && part == cursor_part && cursor_cell >= skip(mid_room) {
                 let before: String = mid_text.as_deref().unwrap_or("").chars().skip(skip(mid_room)).take(cursor_cell - skip(mid_room)).collect();
                 let x = mid_x + width(&before);
                 if x < cols.mid.1 {
-                    let bg = if view.mode == Mode::Insert { Color::LightGreen } else { Color::Gray };
-                    buf.set_style(Rect::new(x, y, 1, 1), Style::new().fg(Color::Black).bg(bg));
+                    match view.mode {
+                        Mode::Insert => caret = Some((x, y)),
+                        Mode::Normal => buf.set_style(Rect::new(x, y, 1, 1), Style::new().fg(Color::Black).bg(Color::Gray)),
+                    }
                 }
             }
             // Les flèches, sur la première ligne du bloc, du côté qui a changé.
@@ -493,7 +518,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         put(buf, cols.left_bar, y, cols.left_bar + 1, "│", dim);
         put(buf, cols.right_bar, y, cols.right_bar + 1, "│", dim);
     }
-    (lines, wrap, mid_x)
+    Drawn { lines, wrap, code_x: mid_x, caret }
 }
 
 /// Ligne d'état : le mode, la place du curseur et ce qu'on peut faire du bloc où

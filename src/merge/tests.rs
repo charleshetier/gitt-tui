@@ -13,6 +13,7 @@ use ratatui::style::Color;
 
 use crate::kit::edit::Mode;
 use crate::kit::git::Repo;
+use crate::kit::term::Screen;
 use crate::merge::app::{Action, App, FileState};
 use crate::merge::model::{Doc, Kind};
 use crate::merge::keys::on_key;
@@ -249,6 +250,38 @@ fn the_result_is_edited_in_insert_mode() {
     let view = screen(&mut app, 120, 16);
     assert!(view.contains("edited by hand") && view.contains("not saved"), "{view}");
     check(&app.sheet().unwrap().doc);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_caret_is_a_bar_while_typing() {
+    let dir = make_conflict("caret", &[]);
+    let mut app = open(&dir);
+    // En mode normal, le curseur est peint sur le caractère : le terminal n'en montre pas.
+    assert!(!app.caret_bar());
+    let caret = |app: &mut App| -> Position {
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        terminal.get_cursor_position().unwrap()
+    };
+
+    // En insertion, c'est celui du terminal, posé là où le caractère s'écrira.
+    press(&mut app, ">A");
+    assert!(app.caret_bar());
+    let first = caret(&mut app);
+    press(&mut app, "xy");
+    let after = caret(&mut app);
+    assert_eq!((after.x, after.y), (first.x + 2, first.y));
+
+    // Esc rend le mode normal, et le curseur son pavé peint.
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.caret_bar());
+    // En mode normal, les touches sont des commandes : la recherche a son champ.
+    press(&mut app, "/");
+    assert!(app.prompt.is_some() && !app.caret_bar());
+    key(&mut app, KeyCode::Esc);
+    press(&mut app, "i");
+    assert!(app.caret_bar());
     let _ = std::fs::remove_dir_all(dir);
 }
 

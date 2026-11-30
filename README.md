@@ -148,10 +148,24 @@ Read, and nothing uses it yet: the file is there so a tool of the suite can find
       "name": "LM Studio",
       "options": { "baseURL": "http://127.0.0.1:1222/v1" },
       "models": { "deepseek-r1-0528-qwen3-8b": { "name": "DeepSeek R1" } }
+    },
+    "anthropic": {
+      "options": { "apiKey": "{env:ANTHROPIC_API_KEY}" }
     }
   },
   "model": "lmstudio/deepseek-r1-0528-qwen3-8b"
 }
 ```
 
-The `provider` entries and the default `model` are parsed; `options.apiKey` is kept as written, `{env:…}` included, and nothing is resolved or sent anywhere.
+**Keys stay out of the file.** `options.apiKey` holds where the key is, not the key:
+
+| written | where the key is read |
+| --- | --- |
+| `{env:ANTHROPIC_API_KEY}` | the environment variable, at the moment the key is needed |
+| `{file:~/.keys/anthropic}` | that file's content, trimmed — `~` is your home folder |
+| *absent* | `<PROVIDER>_API_KEY`, the variable the clients expect by convention — `anthropic` gives `ANTHROPIC_API_KEY` |
+| anything else | the key itself, in clear in the file |
+
+A variable that is unset, or set to nothing, is reported as missing rather than taken for an empty key, and the key is never printed: a trace shows where it comes from, never what it is. `options.baseURL` accepts `{env:…}` too, resolved when the file is read; if the variable is missing the address is kept as written and the line is reported at startup.
+
+The `provider` entries and the default `model` are parsed; nothing is sent anywhere yet.

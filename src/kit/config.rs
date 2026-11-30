@@ -8,6 +8,7 @@
 //! comme dans les `jsonc` d'opencode et de VS Code.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -185,12 +186,21 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default();
+            // L'URL ne cache rien : on développe ses `{env:…}` tout de suite,
+            // et si la variable manque on garde le texte en le signalant.
+            let base_url = option("baseURL").map(|url| match expand(&url) {
+                Ok(expanded) => expanded,
+                Err(why) => {
+                    notes.push(format!("provider.{id}.options.baseURL: {why}"));
+                    url
+                }
+            });
             self.providers.list.push(Provider {
                 name: text("name").unwrap_or_else(|| id.clone()),
                 id: id.clone(),
                 npm: text("npm"),
-                base_url: option("baseURL"),
-                api_key: option("apiKey"),
+                base_url,
+                api_key: option("apiKey").as_deref().map(Secret::parse),
                 models,
             });
         }
@@ -207,9 +217,122 @@ pub struct Provider {
     /// Paquet npm du client, pour les fournisseurs qu'opencode ne connaît pas.
     pub npm: Option<String>,
     pub base_url: Option<String>,
-    /// Tel qu'écrit dans le fichier : souvent `{env:MA_VARIABLE}`.
-    pub api_key: Option<String>,
+    /// Où est la clé, telle que le fichier la désigne : rien n'est lu avant
+    /// [`Secret::read`], et la configuration ne garde jamais la clé elle-même
+    /// quand elle vit ailleurs que dans le fichier.
+    pub api_key: Option<Secret>,
     pub models: Vec<Model>,
+}
+
+impl Provider {
+    /// La clé à présenter : celle du fichier, et sinon la variable
+    /// d'environnement que les clients attendent par convention.
+    pub fn key(&self) -> Secret {
+        self.api_key.clone().unwrap_or_else(|| Secret::Env(variable(&self.id)))
+    }
+}
+
+/// `anthropic` → `ANTHROPIC_API_KEY`, la convention des clients d'opencode.
+fn variable(id: &str) -> String {
+    let name: String =
+        id.chars().map(|letter| if letter.is_ascii_alphanumeric() { letter.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{name}_API_KEY")
+}
+
+/// Où se trouve une clé d'API. Les clés n'ont pas à être écrites dans la
+/// configuration : `{env:MA_VARIABLE}` les prend dans l'environnement, et
+/// `{file:chemin}` dans un fichier, comme chez opencode.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Secret {
+    /// Écrite en clair dans le fichier de configuration.
+    Text(String),
+    /// Dans une variable d'environnement, nommée ici.
+    Env(String),
+    /// Dans un fichier, dont voici le chemin.
+    File(String),
+}
+
+impl Secret {
+    /// Lit `{env:NOM}` et `{file:chemin}` ; tout le reste est la clé elle-même.
+    fn parse(text: &str) -> Self {
+        match placeholder(text) {
+            Some(("env", name)) => Secret::Env(name.to_string()),
+            Some(("file", path)) => Secret::File(path.to_string()),
+            _ => Secret::Text(text.to_string()),
+        }
+    }
+
+    /// La clé, lue maintenant. L'erreur dit ce qui manque, sans rien supposer :
+    /// une variable vide vaut une variable absente.
+    pub fn read(&self) -> Result<String, String> {
+        match self {
+            Secret::Text(text) => expand(text),
+            Secret::Env(name) => match std::env::var(name) {
+                Ok(value) if !value.trim().is_empty() => Ok(value),
+                Ok(_) => Err(format!("${name} is empty")),
+                Err(_) => Err(format!("${name} is not set")),
+            },
+            Secret::File(path) => match std::fs::read_to_string(home(path)) {
+                Err(why) => Err(format!("{path}: {why}")),
+                Ok(read) if read.trim().is_empty() => Err(format!("{path} is empty")),
+                Ok(read) => Ok(read.trim().to_string()),
+            },
+        }
+    }
+
+    /// D'où vient la clé, pour en parler sans la montrer.
+    pub fn source(&self) -> String {
+        match self {
+            Secret::Text(_) => "the configuration file".to_string(),
+            Secret::Env(name) => format!("${name}"),
+            Secret::File(path) => path.clone(),
+        }
+    }
+}
+
+/// Jamais la clé dans une trace : `Config` dérive `Debug`.
+impl fmt::Debug for Secret {
+    fn fmt(&self, screen: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Secret::Text(_) => screen.write_str("Text(hidden)"),
+            Secret::Env(name) => write!(screen, "Env(${name})"),
+            Secret::File(path) => write!(screen, "File({path})"),
+        }
+    }
+}
+
+/// Un chemin de clé, où `~` vaut le dossier de l'utilisateur.
+fn home(path: &str) -> PathBuf {
+    let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) else { return PathBuf::from(path) };
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// `{env:NOM}` ou `{file:chemin}`, pris en entier.
+fn placeholder(text: &str) -> Option<(&str, &str)> {
+    let inside = text.strip_prefix('{')?.strip_suffix('}')?;
+    let (kind, rest) = inside.split_once(':')?;
+    matches!(kind, "env" | "file").then_some((kind, rest))
+}
+
+/// Remplace les `{env:NOM}` et `{file:chemin}` d'un texte ; le reste, accolades
+/// comprises, passe tel quel.
+fn expand(text: &str) -> Result<String, String> {
+    let mut done = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let Some(end) = rest[start..].find('}').map(|at| start + at) else { break };
+        done.push_str(&rest[..start]);
+        match placeholder(&rest[start..=end]) {
+            Some(_) => done.push_str(&Secret::parse(&rest[start..=end]).read()?),
+            None => done.push_str(&rest[start..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    done.push_str(rest);
+    Ok(done)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,8 +717,63 @@ mod tests {
         assert_eq!(lmstudio.models.iter().map(|model| model.name.as_str()).collect::<Vec<_>>(), ["DeepSeek R1", "qwen3"]);
         // Un fournisseur sans nom ni modèle tient quand même, avec sa clé.
         let anthropic = config.providers.get("anthropic").expect("le fournisseur");
-        assert_eq!((anthropic.name.as_str(), anthropic.api_key.as_deref()), ("anthropic", Some("{env:ANTHROPIC_API_KEY}")));
+        assert_eq!(anthropic.name, "anthropic");
+        assert_eq!(anthropic.api_key, Some(Secret::Env("ANTHROPIC_API_KEY".to_string())));
         assert!(anthropic.models.is_empty() && anthropic.base_url.is_none());
+        // Sans clé dans le fichier, c'est la variable d'usage qui est attendue.
+        assert_eq!(lmstudio.api_key, None);
+        assert_eq!(lmstudio.key(), Secret::Env("LMSTUDIO_API_KEY".to_string()));
+    }
+
+    /// La variable `GITT_CONFIG` est posée dans tous les environnements de test,
+    /// et `PATH` ne manque jamais : deux variables sûres pour les lectures.
+    #[test]
+    fn a_key_read_from_the_environment() {
+        assert_eq!(Secret::parse("{env:MA_CLE}"), Secret::Env("MA_CLE".to_string()));
+        assert_eq!(Secret::parse("{file:/tmp/ma-cle}"), Secret::File("/tmp/ma-cle".to_string()));
+        assert_eq!(Secret::parse("sk-une-vraie-cle"), Secret::Text("sk-une-vraie-cle".to_string()));
+        // Une variable absente, ou vide, dit laquelle manque sans inventer de clé.
+        let missing = Secret::Env("GITT_PAS_DE_VARIABLE_ICI".to_string());
+        assert_eq!(missing.read(), Err("$GITT_PAS_DE_VARIABLE_ICI is not set".to_string()));
+        assert_eq!(missing.source(), "$GITT_PAS_DE_VARIABLE_ICI");
+        assert!(Secret::Env("PATH".to_string()).read().is_ok_and(|path| !path.is_empty()));
+        // Un texte peut mêler une variable au reste.
+        assert!(Secret::Text("Bearer {env:PATH}".to_string()).read().is_ok_and(|key| key.starts_with("Bearer /")));
+        assert_eq!(Secret::Text("{autre:chose}".to_string()).read(), Ok("{autre:chose}".to_string()));
+        // La clé elle-même ne doit jamais sortir dans une trace.
+        assert_eq!(format!("{:?}", Secret::Text("sk-une-vraie-cle".to_string())), "Text(hidden)");
+    }
+
+    #[test]
+    fn a_key_read_from_a_file() {
+        let path = std::env::temp_dir().join(format!("gitt-key-{}", std::process::id()));
+        std::fs::write(&path, "sk-une-vraie-cle\n").unwrap();
+        let text = path.display().to_string();
+        let secret = Secret::File(text.clone());
+        assert_eq!(secret.read(), Ok("sk-une-vraie-cle".to_string()));
+        assert_eq!(secret.source(), text);
+        std::fs::remove_file(&path).unwrap();
+        assert!(secret.read().is_err());
+        // `~` vaut le dossier de l'utilisateur.
+        let home = std::env::var("HOME").expect("HOME");
+        assert_eq!(super::home("~/.keys/anthropic"), PathBuf::from(format!("{home}/.keys/anthropic")));
+        assert_eq!(super::home("/etc/keys"), PathBuf::from("/etc/keys"));
+    }
+
+    /// Une URL peut elle aussi venir de l'environnement ; si la variable manque,
+    /// le texte est gardé tel quel et la ligne est signalée.
+    #[test]
+    fn an_address_read_from_the_environment() {
+        let config = read(
+            "url",
+            &[(
+                "providers.json",
+                r#"{ "provider": { "maison": { "options": { "baseURL": "http://{env:GITT_PAS_D_HOTE}/v1" } } } }"#,
+            )],
+        );
+        let maison = config.providers.get("maison").expect("le fournisseur");
+        assert_eq!(maison.base_url.as_deref(), Some("http://{env:GITT_PAS_D_HOTE}/v1"));
+        assert_eq!(config.notes, ["providers.json: provider.maison.options.baseURL: $GITT_PAS_D_HOTE is not set"]);
     }
 
     /// Une table de raccourcis pour les tests : deux actions, deux touches.

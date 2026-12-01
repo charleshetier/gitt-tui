@@ -88,12 +88,13 @@ Without a system clipboard — a remote session, a terminal with no display serv
 
 The model does not merely read the block. It is given the three versions, the lines around them, and the commits of each side on that file — then it reads the repository itself, with five read-only tools: `git_log` and `git_show` for the intent behind a change, `git_diff` for a whole side, `read_file` for the code as it stands, and `grep` for where something went. That last one is the point of the exercise: when a side moved or renamed the code the other side changed, the resolution is not in the block, and a model that cannot look around will quietly drop one side's work. It has no tool that writes.
 
-While it works, the status bar says what it is reading and for how long; `Esc` gives it up. The answer arrives in the result in violet — a shade that is neither taken, dropped nor edited, so a proposal is never mistaken for a decision:
+While it works, the block belongs to it: its result turns violet, a spinner runs in both gutters, the whole block fades a shade, and the result stops taking edits — a proposal is written for the block the model read, so that block must not move under it. Reading, searching, copying and changing file all stay open. The status bar says what it is reading and for how long; `Esc` gives it up and hands the block back. The answer arrives in the result in violet — a shade that is neither taken, dropped nor edited, so a proposal is never mistaken for a decision:
 
 - `Enter` keeps it. It becomes an edit like any other, and `u` undoes it.
 - `Esc` refuses it: the result goes back to what it was, and `u` brings the proposal back if you change your mind.
 - `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere, a file the change should follow — and what it read to say so.
 - `Tab` cycles through its other ideas, when the choice depends on something only you know. Each one lands in the result in turn, so you compare the code, not the description.
+- `Alt+M` again, on a proposal, refuses it and asks afresh.
 - `Alt+Shift+M` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
 
 The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays usable: move, read, settle another conflict.

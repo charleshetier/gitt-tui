@@ -865,3 +865,47 @@ fn pasting_into_a_prompt() {
     let shown = screen(&mut app, 100, 14);
     assert!(shown.contains(&format!("find: {line}")), "{shown}");
 }
+
+/// Pendant que le modèle travaille, le bloc est à lui : le résultat ne se
+/// modifie plus, et l'écran le dit autrement que par la seule ligne d'état.
+#[test]
+fn the_result_is_read_only_while_the_model_works() {
+    let dir = make_conflict("locked", &[]);
+    let mut app = open(&dir);
+    let seg = app.sheet().unwrap().pos().seg;
+    let before = text(&app);
+    app.waiting_on(seg);
+
+    // Tout ce qui écrirait est refusé, et dit pourquoi.
+    for keys in ["i", ">", "<", "m", "dd", "x", "p", "u", " "] {
+        press(&mut app, keys);
+        assert_eq!(text(&app), before, "{keys} ne doit rien changer");
+        assert_eq!(app.mode, Mode::Normal, "{keys} ne doit pas ouvrir l'insertion");
+    }
+    ctrl(&mut app, 's');
+    assert!(!app.sheet().unwrap().staged, "Ctrl+S n'écrit pas non plus");
+    let shown = screen(&mut app, 100, 14);
+    assert!(shown.contains("The model is working on this block"), "{shown}");
+
+    // Lire, chercher et copier restent possibles.
+    press(&mut app, "j");
+    press(&mut app, "yy");
+    assert!(app.clipboard.taken().is_some(), "copier reste permis");
+    press(&mut app, "/");
+    assert!(app.prompt.is_some(), "chercher aussi");
+    key(&mut app, KeyCode::Esc);
+
+    // Le bloc porte le sablier, et le reste du fichier non.
+    let shown = screen(&mut app, 100, 14);
+    // L'écran de test est en mode sobre : le sablier y est fait de caractères
+    // que tout terminal connaît.
+    let turning = shown.lines().filter(|line| ['|', '/', '-', '\\'].iter().any(|frame| line.contains(&format!("{frame}│"))));
+    assert_eq!(turning.count(), 1, "une seule ligne porte le sablier : {shown}");
+
+    // Échap rend la main.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.pending.is_none(), "Échap renonce à la demande");
+    press(&mut app, "n");
+    press(&mut app, ">");
+    assert_ne!(text(&app), before, "le résultat se modifie de nouveau");
+}

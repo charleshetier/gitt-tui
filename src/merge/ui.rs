@@ -39,6 +39,10 @@ const LINE_ADD_SYNTAX: Color = Color::Rgb(0, 88, 0);
 /// fois ramené à 256 couleurs.
 const MANUAL_BG: Color = Color::Indexed(23);
 const MANUAL_SYNTAX_BG: Color = Color::Rgb(0, 55, 75);
+/// Sablier du bloc que le modèle tient, dans la gouttière. En mode sobre, ce
+/// que tout terminal sait afficher.
+const SPIN: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
+const SPIN_PLAIN: [&str; 4] = ["|", "/", "-", "\\"];
 /// Fonds d'une proposition du modèle, à l'examen : ni prise ni écartée, un
 /// violet qu'on ne confond avec rien d'autre dans la palette. Comme les autres,
 /// il tient en trois tons, et reste violet une fois ramené à 256 couleurs.
@@ -94,7 +98,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let proposed = app.review.as_ref().filter(|review| review.file == app.current).map(|review| review.seg);
     let cursor = app.sheet().map(|sheet| (sheet.row, sheet.col));
     let pick = app.pick.zip(cursor).map(|(pick, (row, col))| (pick, row, col));
-    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed, pick };
+    // Le bloc en cours de résolution, s'il est dans ce fichier.
+    let working = app
+        .pending
+        .as_ref()
+        .filter(|pending| pending.file == app.current)
+        .map(|pending| (pending.seg, pending.ask.frame()));
+    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed, pick, working, plain: app.plain };
     // Le fichier ouvert, ou ce qui tient lieu de document : un refus, ou la fin.
     let (message, caret) = match app.files.get_mut(app.current).map(|file| &mut file.state) {
         Some(FileState::Open(sheet)) => {
@@ -209,6 +219,9 @@ struct View {
     syntax: bool,
     /// Sélection en cours, et le curseur qui en tient l'autre bout.
     pick: Option<(Pick, usize, usize)>,
+    /// Bloc que le modèle tient, et l'image du sablier.
+    working: Option<(usize, usize)>,
+    plain: bool,
     /// Bloc où se trouve la proposition à l'examen, s'il est dans ce fichier.
     proposed: Option<usize>,
 }
@@ -464,6 +477,10 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         let studied = studied.iter().find(|(seg, ..)| *seg == row.seg);
         let easy = studied.is_some_and(|(_, simple, _)| *simple);
         let proposed = view.proposed == Some(row.seg);
+        // Le bloc que le modèle tient : les deux côtés gardent leurs couleurs,
+        // le résultat prend déjà celle de la proposition qui y arrivera, et tout
+        // s'efface d'un ton le temps de l'attente.
+        let working = view.working.is_some_and(|(seg, _)| seg == row.seg);
         // Ce que cette rangée a changé dans chaque colonne, et la ligne de la
         // base qu'elle remplace : de quoi n'en teinter que les mots qui diffèrent.
         let touched = |column: usize| -> (bool, &[String], Option<usize>) {
@@ -496,7 +513,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
             side(buf, (cols.right.0, right_x, cols.right.1), content(right, &right_text, 2), Column::Side(Side::Right), skip(right_room));
             let mid = (mid_x, y, cols.mid.1);
             let mid_marks = mid_text.as_deref().map(|text| marks(1, text)).unwrap_or_default();
-            let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0, proposed).or(on_cursor.then_some((SEL_BG, SEL_BG)));
+            let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0, proposed || working).or(on_cursor.then_some((SEL_BG, SEL_BG)));
             // Ce qu'une sélection prend passe devant les mots qui diffèrent :
             // pendant qu'on la pose, c'est elle qu'on regarde.
             let taken = view.pick.zip(mid_text.as_deref()).and_then(|((pick, row_at, col), text)| {
@@ -536,8 +553,22 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                     }
                 }
             }
+            // Pendant que le modèle tient le bloc, un sablier à la place des
+            // flèches : elles ne feraient rien, le résultat est en lecture seule.
+            if let Some((_, frame)) = view.working.filter(|_| working)
+                && part == 0
+                && row.line == 0
+            {
+                let turning = match view.plain {
+                    true => SPIN_PLAIN[frame % SPIN_PLAIN.len()],
+                    false => SPIN[frame % SPIN.len()],
+                };
+                let style = Style::new().fg(PROPOSED_FG).add_modifier(Modifier::BOLD);
+                put(buf, cols.left_gutter, y, cols.left_gutter + 1, turning, style);
+                put(buf, cols.right_gutter, y, cols.right_gutter + 1, turning, style);
+            }
             // Les flèches, sur la première ligne du bloc, du côté qui a changé.
-            if part == 0 && row.line == 0 {
+            if part == 0 && row.line == 0 && !working {
                 for (side, x, arrow) in [(Side::Left, cols.left_gutter, TAKE_LEFT), (Side::Right, cols.right_gutter, TAKE_RIGHT)] {
                     if seg.changed(side) {
                         let style = match seg.state(side) {
@@ -552,6 +583,12 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
             }
             put(buf, cols.left_bar, y, cols.left_bar + 1, "│", bar);
             put(buf, cols.right_bar, y, cols.right_bar + 1, "│", bar);
+            // Le bloc qu'on ne peut plus toucher s'efface un peu, le temps que
+            // le modèle réponde.
+            if working {
+                let width = cols.right.1.saturating_sub(cols.left.0);
+                buf.set_style(Rect::new(cols.left.0, y, width, 1), Style::new().add_modifier(Modifier::DIM));
+            }
             lines.push((row.row, part));
             y += 1;
         }

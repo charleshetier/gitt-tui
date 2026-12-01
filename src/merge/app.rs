@@ -341,8 +341,8 @@ pub enum Action {
 pub struct Pending {
     pub ask: Ask,
     /// Fichier et bloc d'alors : le curseur a pu bouger depuis.
-    file: usize,
-    seg: usize,
+    pub file: usize,
+    pub seg: usize,
 }
 
 /// Une proposition à l'examen. Elle est déjà dans le résultat, en violet, mais
@@ -442,7 +442,7 @@ pub struct App {
     before_find: Option<(usize, usize, usize, usize, Option<Find>)>,
     pub confirm: Option<Confirm>,
     flash: Flash,
-    clipboard: Clipboard,
+    pub(crate) clipboard: Clipboard,
     pub hit: HitMap,
     /// Rangées visibles dans le corps, au dernier dessin.
     pub page: usize,
@@ -552,7 +552,33 @@ impl App {
         }
     }
 
+    /// Vrai si l'action change le résultat. Tant que le modèle travaille sur un
+    /// bloc, le document ne bouge pas : sa proposition viserait sinon un bloc
+    /// qui n'est plus celui qu'il a lu.
+    fn changes(action: &Action) -> bool {
+        match action {
+            // Copier une ligne ne change rien ; le reste de l'édition, si.
+            Action::Edit(Edit::YankLine) => false,
+            Action::Edit(_)
+            | Action::Take(_)
+            | Action::Dismiss
+            | Action::Merge { .. }
+            | Action::Save
+            | Action::Stage
+            | Action::Reload
+            | Action::Cut
+            | Action::Accept => true,
+            _ => false,
+        }
+    }
+
     pub fn apply(&mut self, action: Action) {
+        // Pendant l'attente, le résultat est en lecture seule : on peut lire,
+        // chercher, copier, changer de fichier, mais pas écrire.
+        if self.pending.is_some() && Self::changes(&action) {
+            self.flash.set("The model is working on this block · Esc gives it up");
+            return;
+        }
         // Une question attend sa réponse : toute autre touche l'annule.
         if let Some(confirm) = self.confirm.take() {
             match (action, confirm) {
@@ -1177,6 +1203,11 @@ impl App {
             return;
         }
         self.leave_insert();
+        // Redemander après une proposition, c'est la refuser : on repart du
+        // résultat d'avant, sinon la suivante s'ajouterait par-dessus.
+        if self.review.is_some() {
+            self.refuse();
+        }
         let Some(conflict) = self.conflict() else { return };
         let seg = self.sheet().map_or(0, |sheet| sheet.pos().seg);
         match Ask::new(conflict, note) {
@@ -1218,6 +1249,13 @@ impl App {
             before,
             after,
         })
+    }
+
+    /// Fait comme si le modèle travaillait sur un bloc, pour les tests et les
+    /// captures : l'attente se regarde sans fournisseur.
+    #[cfg(test)]
+    pub(crate) fn waiting_on(&mut self, seg: usize) {
+        self.pending = Some(Pending { ask: Ask::waiting(), file: self.current, seg });
     }
 
     /// La proposition arrive : elle entre dans le résultat, et attend son sort.

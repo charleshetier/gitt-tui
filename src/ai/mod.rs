@@ -24,6 +24,9 @@ use crate::ai::client::{Call, Model, Said, Turn};
 /// Allers-retours accordés au modèle avant qu'on renonce.
 const ROUNDS: usize = 8;
 
+/// Durée d'une image du sablier, en millisecondes.
+const FRAME: u64 = 120;
+
 /// Une autre résolution défendable, quand le choix revient au lecteur.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Idea {
@@ -122,11 +125,32 @@ impl Ask {
         self.since.elapsed().as_secs()
     }
 
-    /// Vrai quand ce qui s'affiche a changé : la seconde qui passe, ou l'outil
+    /// Une demande qui n'aboutira pas, pour éprouver l'attente sans modèle.
+    #[cfg(test)]
+    pub fn waiting() -> Ask {
+        let (to, from) = mpsc::channel();
+        // L'émetteur doit survivre, sinon la demande se dirait rompue.
+        std::mem::forget(to);
+        Ask {
+            model: "lmstudio/petit".to_string(),
+            doing: "reading the conflict".to_string(),
+            shown: String::new(),
+            since: Instant::now(),
+            beat: 0,
+            from,
+        }
+    }
+
+    /// Image du sablier, qui tourne tant que le modèle travaille.
+    pub fn frame(&self) -> usize {
+        (self.since.elapsed().as_millis() / FRAME as u128) as usize
+    }
+
+    /// Vrai quand ce qui s'affiche a changé : le sablier qui tourne, ou l'outil
     /// en cours. Sans cela l'écran se redessinerait soixante fois par seconde
     /// pour ne rien changer.
     pub fn moved(&mut self) -> bool {
-        let now = self.waited();
+        let now = self.frame() as u64;
         let moved = now != self.beat || self.doing != self.shown;
         self.beat = now;
         self.shown = self.doing.clone();

@@ -29,9 +29,14 @@ const SIMPLE_LINE_SYNTAX: Color = Color::Rgb(104, 80, 0);
 const SIMPLE_WORD: Color = Color::Indexed(142);
 const SIMPLE_WORD_SYNTAX: Color = Color::Rgb(142, 110, 0);
 /// Troisième teinte d'un conflit, celle des mots qui diffèrent : la palette de
-/// la suite en donne deux, le bloc et la ligne, il manquait celle-ci.
-const WORD_DEL: Color = Color::Indexed(124);
-const WORD_DEL_SYNTAX: Color = Color::Rgb(176, 0, 14);
+/// la suite en donne deux, le bloc et la ligne, il manquait celle-ci. C'est le
+/// haut de la rampe rouge, comme le vert en face est le haut de la sienne : le
+/// rouge est la plus sombre des primaires, et trois rouges purs plus sombres
+/// que celui-ci ne se distinguent plus les uns des autres. Un rouge clair
+/// tiré vers le rose se verrait aussi bien, mais le texte coloré par la
+/// syntaxe cesserait de s'y lire.
+const WORD_DEL: Color = Color::Indexed(196);
+const WORD_DEL_SYNTAX: Color = Color::Rgb(240, 0, 10);
 const WORD_ADD: Color = Color::Indexed(34);
 const WORD_ADD_SYNTAX: Color = Color::Rgb(0, 124, 0);
 /// Fond d'un passage du résultat retouché à la main. Sous la coloration

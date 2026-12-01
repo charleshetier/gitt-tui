@@ -492,8 +492,8 @@ fn syntax_colours_the_diff() {
     assert!(rgb(removed) && removed == added, "{removed:?} {added:?}");
     assert_eq!((removed_bg, added_bg), (Color::Rgb(63, 0, 1), Color::Rgb(0, 56, 0)));
     // Dans la ligne modifiée, seul le mot qui change porte le fond soutenu.
-    assert_eq!(colours(&buffer, "hello\"").1, Color::Rgb(128, 0, 8));
-    assert_eq!(colours(&buffer, "bonjour\"").1, Color::Rgb(0, 88, 0));
+    assert_eq!(colours(&buffer, "hello\"").1, Color::Rgb(200, 0, 10));
+    assert_eq!(colours(&buffer, "bonjour\"").1, Color::Rgb(0, 124, 0));
     assert_eq!(colours(&buffer, "\" ").1, Color::Rgb(63, 0, 1));
     // Les numéros de ligne sont estompés, sur le fond de leur ligne.
     assert_eq!(colours(&buffer, "1 // greeting"), (Color::DarkGray, Color::Reset));

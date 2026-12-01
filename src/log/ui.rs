@@ -1337,6 +1337,38 @@ mod tests {
         assert_eq!(reduced(Color::Rgb(0, 40, 0)), [18; 3]);
     }
 
+    /// Un marqueur doit se détacher du fond de la ligne qui le porte, et c'est en
+    /// clarté perçue que cela se mesure, non en crans de la rampe : le vert y
+    /// gagne vingt-neuf points d'un seul cran, là où le rouge en gagne neuf —
+    /// c'est tout le défaut qu'avait l'ancienne palette. Les quatre paires d'à
+    /// présent valent 26 et 29.
+    #[test]
+    fn a_mark_stands_out_from_its_line() {
+        let pairs = [
+            (SYNTAX_TONES.add, SYNTAX_TONES.add_mark),
+            (SYNTAX_TONES.del, SYNTAX_TONES.del_mark),
+            (TONES.add, TONES.add_mark),
+            (TONES.del, TONES.del_mark),
+        ];
+        // Une couleur indexée est déjà dans la rampe : on lit ses trois crans.
+        let shown = |colour: Color| match colour {
+            Color::Indexed(number) => {
+                let number = i32::from(number) - 16;
+                [number / 36, (number / 6) % 6, number % 6].map(|level| [0, 95, 135, 175, 215, 255][level as usize])
+            }
+            other => reduced(other),
+        };
+        // Clarté perçue d'une couleur, en millièmes pour rester entière.
+        let glow = |[r, g, b]: [i32; 3]| (2126 * r + 7152 * g + 722 * b) / 10000;
+        for (line, mark) in pairs {
+            let (seen, marked) = (shown(line), shown(mark));
+            let step = glow(marked) - glow(seen);
+            assert!(step >= 20, "{line:?} et {mark:?} se ressemblent trop : {step} points de clarté");
+        }
+        // L'ancienne paire rouge, celle qui ne se voyait pas.
+        assert_eq!(glow(shown(Color::Indexed(88))) - glow(shown(Color::Indexed(52))), 8);
+    }
+
     #[test]
     fn civil_dates() {
         assert_eq!(civil(0), (1970, 1, 1));

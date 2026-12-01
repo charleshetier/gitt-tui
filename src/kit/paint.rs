@@ -42,8 +42,13 @@ pub const DIM: Color = Color::DarkGray;
 /// Fond du côté sans vis-à-vis dans le diff en deux colonnes.
 pub const VOID_BG: Color = Color::Indexed(235);
 
-/// Fonds d'un diff : les lignes ajoutées et retirées et, plus soutenus, les
-/// passages modifiés au sein d'une ligne.
+/// Fonds d'un diff : les lignes ajoutées et retirées, et le marqueur des
+/// passages qui diffèrent au sein d'une ligne. Un fond de ligne reste au plus
+/// sombre, où le code se lit ; le marqueur s'en détache d'assez de clarté pour
+/// se voir, sans en prendre au point d'effacer le texte qu'il porte. Il en faut
+/// trois crans de la rampe au rouge, la plus sombre des primaires, là où un
+/// seul suffit au vert — et un cran de plus y rendrait les chaînes de
+/// caractères du thème illisibles.
 #[derive(Clone, Copy)]
 pub struct Tones {
     pub add: Color,
@@ -56,7 +61,7 @@ pub const TONES: Tones = Tones {
     add: Color::Indexed(22),
     del: Color::Indexed(52),
     add_mark: Color::Indexed(28),
-    del_mark: Color::Indexed(88),
+    del_mark: Color::Indexed(160),
 };
 
 /// Les mêmes fonds sous la coloration syntaxique : plus sombres, pour que chaque
@@ -66,8 +71,8 @@ pub const TONES: Tones = Tones {
 pub const SYNTAX_TONES: Tones = Tones {
     add: Color::Rgb(0, 56, 0),
     del: Color::Rgb(63, 0, 1),
-    add_mark: Color::Rgb(0, 88, 0),
-    del_mark: Color::Rgb(128, 0, 8),
+    add_mark: Color::Rgb(0, 124, 0),
+    del_mark: Color::Rgb(200, 0, 10),
 };
 
 /// Largeur de code en deçà de laquelle le retour à la ligne est abandonné.

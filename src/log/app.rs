@@ -9,6 +9,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::kit::Tool;
 use crate::kit::find::Needle;
+use crate::kit::git::output;
 use crate::kit::notice::{Clipboard, Flash};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, SideBySide};
 use crate::log::git::{
@@ -412,6 +413,8 @@ pub struct HitMap {
     pub file_top: usize,
     pub chips: Vec<(Rect, u8)>,
     pub pane_copy: Option<Rect>,
+    /// Icône au bout du libellé d'un commit : un clic copie son message entier.
+    pub card_copy: Option<Rect>,
     /// Nom du dossier et nom du dépôt dans l'en-tête : un clic copie le chemin ou l'URL.
     pub folder: Option<Rect>,
     pub remote: Option<Rect>,
@@ -462,6 +465,8 @@ pub enum Action {
     CopySelected,
     /// Copie le hash du commit affiché, quel que soit le niveau.
     CopyHash,
+    /// Clic sur l'icône du libellé : copier le message entier du commit.
+    CopyMessage,
     /// Copie le chemin du dossier du dépôt.
     CopyFolder,
     /// Copie l'URL du remote `origin`.
@@ -575,7 +580,7 @@ pub struct App {
     meta_reader: MetaReader,
     meta_cache: HashMap<usize, Meta>,
     diffs: DiffWorker,
-    clipboard: Clipboard,
+    pub(crate) clipboard: Clipboard,
 }
 
 impl App {
@@ -1935,6 +1940,19 @@ impl App {
                             self.copy(text);
                         }
                     }
+                }
+            }
+            Action::CopyMessage => {
+                // Le libellé seul est à l'écran ; c'est le message entier qu'on
+                // veut, et il se demande à git au moment du clic plutôt que de
+                // tenir en mémoire pour chaque commit du graphe.
+                let Some(oid) = self.pane.as_ref().map(|pane| pane.oid).filter(|oid| !oid.is_worktree()) else {
+                    self.flash.set("No commit open: Alt+Y copies the message of one");
+                    return;
+                };
+                match output(&self.repo.root, &["log", "-1", "--format=%B", &oid.to_hex()]) {
+                    Ok(message) => self.copy(message.trim_end().to_string()),
+                    Err(why) => self.flash.set(format!("Cannot read the message: {why}")),
                 }
             }
             Action::CopyHash => {

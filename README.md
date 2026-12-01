@@ -43,6 +43,8 @@ A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows
 
 `gitchange` compares the working tree and the index to HEAD, and lists the untracked files too. `Enter` opens the diff of a file, `Enter` again the whole file; `R` reads the changes again. The selection with the mouse, the search with `/` and the wrapping with `z` work as in `gitlog`; what belongs to the graph (commit search, branch commands, `H`) is not there.
 
+Two copy icons sit in the commit view: the one beside `Commit abc1234` copies the hash, the one at the end of the subject line copies the whole message — the body that the one-line subject does not show, read from git at the moment it is asked for. `Alt+Y` does the same without the mouse.
+
 Drag the mouse over the code of a diff to select it: the text is copied to the clipboard when the button is released.
 
 `V` does the same without the mouse. It takes the first line of code shown, `j` and `k` grow or shrink the selection, `y` copies it and `Esc` drops it — so scroll the first line you want to the top, then take as many as you need. `y` with nothing selected keeps its usual meaning: the commit hash, the file path, or the branch name under the cursor.
@@ -141,7 +143,7 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `copy-message` `select-lines` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 

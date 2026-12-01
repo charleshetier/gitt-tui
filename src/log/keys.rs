@@ -63,6 +63,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("root", "r"),
     ("copy", "y"),
     ("select-lines", "V"),
+    ("copy-message", "alt+y"),
     ("next", "n"),
     ("previous", "N"),
     ("help", "?"),
@@ -105,6 +106,11 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
     // Les touches redéfinies se lisent comme celles d'origine : la répartition
     // qui suit reste celle de l'outil.
     let key = config().keys(app.tool).read(key)?;
+    // Sous Alt, le message entier d'un commit ; `y` reste à tout le reste. Une
+    // touche tenue avec Alt ne vaut jamais la touche seule.
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return (key.code == KeyCode::Char('y')).then_some(Action::CopyMessage);
+    }
     Some(match key.code {
         KeyCode::Char('q') => Action::Back { quit: true },
         KeyCode::Esc => Action::Back { quit: false },
@@ -138,7 +144,7 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
 }
 
 /// Traduit un clic ou la molette en action, d'après les zones du dernier rendu.
-fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
+pub(crate) fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
     let hit = &app.hit;
     let pos = Position::new(mouse.column, mouse.row);
     match mouse.kind {
@@ -166,6 +172,9 @@ fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
             }
             if hit.pane_copy.is_some_and(|rect| rect.contains(pos)) {
                 return Some(Action::CopyHash);
+            }
+            if hit.card_copy.is_some_and(|rect| rect.contains(pos)) {
+                return Some(Action::CopyMessage);
             }
             if hit.graph.contains(pos) {
                 // Sous la dernière ligne du graphe, il n'y a rien à ouvrir.

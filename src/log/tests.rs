@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::kit::Tool;
 use crate::log::app::{Action, App, FilesState, HierState, NodeStyle};
 use crate::log::git::Repo;
-use crate::log::ui;
+use crate::log::{keys, ui};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -332,7 +333,7 @@ fn copy_step_and_help_shortcuts() {
     app.apply(Action::ToggleHelp);
     let help = screen(&mut app, 110, 30);
     println!("{help}");
-    assert!(help.contains("Keyboard shortcuts") && help.contains("Copy the selection, else the hash"));
+    assert!(help.contains("Keyboard shortcuts") && help.contains("The selection, the hash or the path"));
     assert!(help.contains("╰") && help.contains("the wheel scrolls it"));
     app.apply(Action::Move(1));
     app.apply(Action::Back { quit: true });
@@ -1869,6 +1870,51 @@ fn the_keyboard_selects_lines_of_a_diff() {
     app.apply(Action::Back { quit: false });
     assert!(app.selected_text().is_none());
     assert!(app.pane.as_ref().is_some_and(|pane| pane.diff.is_some()), "le diff reste ouvert");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// L'icône au bout du libellé d'un commit copie son message entier, corps
+/// compris — ce que l'écran ne montre pas, puisqu'il n'en tient que la première
+/// ligne. Le clic passe par la carte des zones cliquables, comme un vrai clic.
+#[test]
+fn the_button_copies_the_whole_commit_message() {
+    let dir = std::env::temp_dir().join(format!("gitlog-test-message-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("notes.txt"), "alpha\n").unwrap();
+    git(&dir, &["add", "."]);
+    let message = "feat: le titre du commit\n\nLe corps, sur deux lignes,\nque l'écran ne montre pas.";
+    git(&dir, &["commit", "-q", "-m", message]);
+
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    app.apply(Action::Open);
+    wait(&mut app, "fichiers", |app| app.pane.as_ref().is_some_and(|pane| matches!(pane.files, FilesState::Ready(_))));
+
+    // L'icône se pose au bout du libellé, et la carte des clics la connaît.
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("feat: le titre du commit"), "{shown}");
+    let icon = app.hit.card_copy.expect("l'icône est là");
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: icon.x + 1,
+        row: icon.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let action = keys::on_mouse(&app, click).expect("le clic porte");
+    assert!(matches!(action, Action::CopyMessage), "le clic doit copier le message");
+    app.apply(action);
+    // `Alt+Y` fait la même chose sans la souris, et `y` seul garde le sien.
+    let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+    assert!(matches!(keys::on_key(&app, alt_y), Some(Action::CopyMessage)));
+    let plain_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(matches!(keys::on_key(&app, plain_y), Some(Action::CopySelected)));
+    // Le message entier, sans le saut de ligne final que git ajoute.
+    assert_eq!(app.clipboard.taken(), Some(message.to_string()));
+    assert!(app.flash().is_some_and(|said| said.contains("Copied 4 lines")), "{:?}", app.flash());
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

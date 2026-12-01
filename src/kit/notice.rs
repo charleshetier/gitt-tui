@@ -87,12 +87,31 @@ impl Clipboard {
 
     /// Copie en retenant son type, et dit ce qui a été fait.
     pub fn yank_and_tell(&mut self, text: &str, kind: Copied) -> String {
+        let said = self.tell(text);
         self.mine = Some((text.to_string(), kind));
-        self.copy_and_tell(text)
+        said
     }
 
-    /// Copie `text` et dit ce qui a été fait, pour le message éphémère.
+    /// La dernière copie faite d'ici, pour les tests.
+    #[cfg(test)]
+    pub fn taken(&self) -> Option<String> {
+        self.mine.as_ref().map(|(text, _)| text.clone())
+    }
+
+    /// Copie `text` et dit ce qui a été fait, pour le message éphémère. Toute
+    /// copie nourrit le registre : un message de commit pris dans `gitlog` se
+    /// colle dans `gitmerge`, presse-papiers système ou non.
     pub fn copy_and_tell(&mut self, text: &str) -> String {
+        // Plusieurs lignes se recollent comme des lignes entières.
+        let kind = match text.contains('\n') {
+            true => Copied::Lines,
+            false => Copied::Chars,
+        };
+        self.yank_and_tell(text, kind)
+    }
+
+    /// Le message à montrer, la copie faite.
+    fn tell(&mut self, text: &str) -> String {
         // Un extrait de plusieurs lignes ne tient pas dans le message.
         let said = match text.lines().count() {
             lines if lines > 1 => format!("Copied {lines} lines"),

@@ -602,11 +602,20 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
     let list_y = area.y + 3;
     let list_h = area.height.saturating_sub(3);
     app.pane_height = list_h as usize;
+    let plain = app.plain;
     let Some(pane) = &mut app.pane else { return };
 
     // Encadré : le libellé du commit et son auteur sur un fond légèrement tramé.
     buf.set_style(Rect::new(area.x, area.y, area.width, area.height.min(2)), Style::new().bg(CARD_BG));
-    put(buf, x0, area.y, end, &pane.meta.subject, Style::new().add_modifier(Modifier::BOLD));
+    // L'icône qui copie le message entier tient le bout de la ligne : un libellé
+    // est souvent plus long que la place, et une icône qui le suit disparaîtrait
+    // justement là où le message vaut la peine d'être copié.
+    let icon = (!pane.oid.is_worktree() && end > x0 + 8).then_some(Rect::new(end - 3, area.y, 3, 1));
+    let room = icon.map_or(end, |icon| icon.x.saturating_sub(1));
+    put(buf, x0, area.y, room, &pane.meta.subject, Style::new().add_modifier(Modifier::BOLD));
+    if let Some(icon) = icon {
+        put(buf, icon.x, area.y, end, copy_icon(plain), Style::new().bg(CARD_BG));
+    }
     let info = if pane.oid.is_worktree() {
         "working tree and index, compared to HEAD".to_string()
     } else {
@@ -614,6 +623,8 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
     };
     put(buf, x0, area.y + 1, end, &info, Style::new().fg(Color::Gray));
 
+    app.hit.card_copy = icon;
+    let Some(pane) = &mut app.pane else { return };
     let files: &[FileEntry] = match &pane.files {
         FilesState::Loading => {
             put(buf, x0, area.y + 2, end, "Loading files…", dim);
@@ -1130,7 +1141,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("q  Esc", "Go back one level, leave a search; q quits from the graph"),
     ("", ""),
     ("", "Actions"),
-    ("y", "Copy the selection, else the hash, the path or the branch"),
+    ("y · Alt+Y", "The selection, the hash or the path · the whole message"),
     ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
     ("b h · b f", "Branch hierarchy · pick the branches of the graph"),
     ("b t · r", "Show or hide the tags · in the hierarchy, root here"),
@@ -1142,7 +1153,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", ""),
     ("", "Mouse"),
     ("Click", "Open a commit or a file; the wheel scrolls it"),
-    ("Click copy icon", "Copy the hash of the open commit"),
+    ("Click copy icon", "The hash of the open commit, or its whole message"),
     ("Click header", "On the folder: copy its path; on the repo: its URL"),
     ("Drag on a diff", "Select code: it is copied when the button is released"),
 ];

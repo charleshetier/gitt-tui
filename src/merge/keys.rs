@@ -92,7 +92,9 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("select", "v"),
     ("select-lines", "V"),
     ("propose", "alt+m"),
-    ("propose-with-a-note", "alt+M"),
+    ("propose-all", "alt+M"),
+    ("propose-with-a-note", "alt+n"),
+    ("propose-all-with-a-note", "alt+N"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -126,6 +128,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         // Le panneau des raisons retient les touches, comme l'aide.
         if review.explain {
             return match key.code {
+                KeyCode::Enter if alt => Some(Action::AcceptAll),
                 KeyCode::Enter => Some(Action::Accept),
                 KeyCode::Tab => Some(Action::Idea(1)),
                 KeyCode::BackTab => Some(Action::Idea(-1)),
@@ -133,12 +136,18 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
                 _ => None,
             };
         }
+        // Plusieurs propositions : `n` et `N` passent de l'une à l'autre, et
+        // `Alt+Entrée` les garde toutes d'un coup.
+        let several = review.items.len() > 1;
         let answered = match key.code {
+            KeyCode::Enter if alt => Some(Action::AcceptAll),
             KeyCode::Enter => Some(Action::Accept),
             KeyCode::Esc => Some(Action::Refuse),
-            KeyCode::Char('e') => Some(Action::Explain),
+            KeyCode::Char('e') if !alt => Some(Action::Explain),
             KeyCode::Tab => Some(Action::Idea(1)),
             KeyCode::BackTab => Some(Action::Idea(-1)),
+            KeyCode::Char('n') if several && !alt => Some(Action::Judge(1)),
+            KeyCode::Char('N') if several && !alt => Some(Action::Judge(-1)),
             _ => None,
         };
         if answered.is_some() {
@@ -184,10 +193,16 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     // La demande au modèle tient sous Alt, dans les deux modes : elle prolonge
     // le `m` de la fusion mot à mot sans prendre une touche à l'éditeur.
     if let KeyCode::Char(letter) = key.code
-        && letter.eq_ignore_ascii_case(&'m')
         && key.modifiers.contains(KeyModifiers::ALT)
     {
-        return Some(Action::Propose { note: letter.is_uppercase() });
+        // La majuscule vaut pour tout le fichier, comme `M` après `m` ; `n`
+        // ajoute une consigne avant de demander.
+        let all = letter.is_uppercase();
+        match letter.to_ascii_lowercase() {
+            'm' => return Some(Action::Propose { note: false, all }),
+            'n' => return Some(Action::Propose { note: true, all }),
+            _ => {}
+        }
     }
     // D'une ligne à l'autre, dans les deux modes.
     let moved = match key.code {

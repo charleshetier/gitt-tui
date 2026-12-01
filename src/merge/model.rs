@@ -363,6 +363,20 @@ impl Doc {
         self.segs.iter().map(|seg| seg.rows()).sum()
     }
 
+    /// Les blocs qu'une plage de rangées traverse, dans l'ordre.
+    pub fn segs_in(&self, rows: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+        let mut first = 0;
+        let mut found = Vec::new();
+        for (at, seg) in self.segs.iter().enumerate() {
+            let next = first + seg.rows();
+            if seg.rows() > 0 && first <= *rows.end() && next > *rows.start() {
+                found.push(at);
+            }
+            first = next;
+        }
+        found
+    }
+
     /// Première rangée d'un segment.
     pub fn seg_row(&self, seg: usize) -> usize {
         self.segs[..seg.min(self.segs.len())].iter().map(|seg| seg.rows()).sum()

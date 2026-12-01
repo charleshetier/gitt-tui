@@ -23,11 +23,20 @@ pub struct Conflict {
     pub operation: String,
     pub ours: String,
     pub theirs: String,
+    /// Les blocs à régler, tous du même fichier. Posés ensemble, ils se règlent
+    /// mieux que l'un après l'autre : deux conflits d'un fichier ont le plus
+    /// souvent la même cause, et ce que le modèle apprend du premier sert au second.
+    pub blocks: Vec<Block>,
+}
+
+/// Un bloc en conflit, dans ses trois versions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Block {
     /// Numéro de la première ligne du bloc dans le résultat.
     pub line: usize,
     pub base: Vec<String>,
-    pub our_lines: Vec<String>,
-    pub their_lines: Vec<String>,
+    pub ours: Vec<String>,
+    pub theirs: Vec<String>,
     /// Le résultat juste avant et juste après le bloc.
     pub before: Vec<String>,
     pub after: Vec<String>,
@@ -92,6 +101,11 @@ found elsewhere, with its file and line.
 - alternatives: the other defensible resolutions, when the choice depends on \
 something only the reader knows.
 
+When several blocks are given, they belong to one file and usually share a \
+cause: a rename, a changed signature, a moved function. Look once, then call \
+propose once per block, with its number in block. Resolve them consistently: \
+what you decide for one must hold for the others.
+
 You read the repository and nothing else: there is no tool that writes, and the \
 reader accepts or refuses your lines themselves.";
 
@@ -113,20 +127,36 @@ impl Conflict {
             "The three versions of the whole file are the git stages: git_show :1:{} for BASE, :2: for OURS, :3: for THEIRS.\n",
             self.path
         ));
-        text.push_str(&format!("\nFile: {}, block at line {}.\n", self.path, self.line));
-
-        let block = |name: &str, lines: &[String]| match lines.is_empty() {
+        // Un seul bloc se dit sans numéro ; plusieurs se numérotent, et c'est
+        // ce numéro que `propose` reprend.
+        match self.blocks.as_slice() {
+            [only] => text.push_str(&format!("\nFile: {}, block at line {}.\n", self.path, only.line)),
+            many => text.push_str(&format!(
+                "\nFile: {}, {} blocks to resolve. Call propose once for each, with its number.\n",
+                self.path,
+                many.len()
+            )),
+        }
+        let version = |name: &str, lines: &[String]| match lines.is_empty() {
             true => format!("\n--- {name} (nothing)\n"),
             false => format!("\n--- {name} ({} lines)\n{}\n", lines.len(), lines.join("\n")),
         };
-        text.push_str(&block("BASE", &self.base));
-        text.push_str(&block("OURS", &self.our_lines));
-        text.push_str(&block("THEIRS", &self.their_lines));
-        if !self.before.is_empty() {
-            text.push_str(&format!("\n--- the lines just above the block\n{}\n", self.before.join("\n")));
+        for (at, block) in self.blocks.iter().enumerate() {
+            if self.blocks.len() > 1 {
+                text.push_str(&format!("\n=== Block {}, at line {}\n", at + 1, block.line));
+            }
+            text.push_str(&version("BASE", &block.base));
+            text.push_str(&version("OURS", &block.ours));
+            text.push_str(&version("THEIRS", &block.theirs));
+            if !block.before.is_empty() {
+                text.push_str(&format!("\n--- the lines just above the block\n{}\n", block.before.join("\n")));
+            }
+            if !block.after.is_empty() {
+                text.push_str(&format!("\n--- the lines just below the block\n{}\n", block.after.join("\n")));
+            }
         }
-        if !self.after.is_empty() {
-            text.push_str(&format!("\n--- the lines just below the block\n{}\n", self.after.join("\n")));
+        if self.blocks.len() > 1 {
+            text.push_str("\n=== For the whole file\n");
         }
         // Les commits de chaque côté sur ce fichier : l'intention, en une ligne.
         for (name, range) in [("our side", &facts.our_range), ("the incoming side", &facts.their_range)] {

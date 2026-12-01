@@ -9,7 +9,7 @@ use std::process::Command;
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::ai::brief::Conflict;
+use crate::ai::brief::{Block, Conflict};
 use crate::ai::client::{self, Model, Offer, Said, Turn, Wire};
 use crate::kit::config::{Provider, Secret};
 
@@ -257,12 +257,14 @@ fn the_brief_shows_both_sides() {
         operation: "rebase".to_string(),
         ours: "main".to_string(),
         theirs: "feature/sort".to_string(),
-        line: 12,
-        base: lines("let a = 1;"),
-        our_lines: lines("let a = 2;"),
-        their_lines: lines("let a = 3;"),
-        before: lines("fn main() {"),
-        after: lines("}"),
+        blocks: vec![Block {
+            line: 12,
+            base: lines("let a = 1;"),
+            ours: lines("let a = 2;"),
+            theirs: lines("let a = 3;"),
+            before: lines("fn main() {"),
+            after: lines("}"),
+        }],
     };
     let brief = conflict.brief();
     assert!(brief.contains("rebase of feature/sort into main"), "{brief}");
@@ -288,12 +290,7 @@ fn a_conflict_without_an_operation() {
         operation: String::new(),
         ours: "main".to_string(),
         theirs: "theirs".to_string(),
-        line: 1,
-        base: Vec::new(),
-        our_lines: vec!["a".to_string()],
-        their_lines: Vec::new(),
-        before: Vec::new(),
-        after: Vec::new(),
+        blocks: vec![Block { line: 1, ours: vec!["a".to_string()], ..Block::default() }],
     };
     let brief = conflict.brief();
     assert!(brief.contains("Conflicts on main, with no operation in progress."), "{brief}");
@@ -431,4 +428,120 @@ fn a_real_opencode_configuration() {
     assert_eq!(body["chat_template_kwargs"]["preserve_thinking"], true);
     assert_eq!(body["temperature"], 0.6);
     assert_eq!(body["model"], "qwen36-35b-a3b-fp8");
+}
+
+/// Deux blocs d'un même fichier partent dans un seul dossier, numérotés ; un
+/// seul se dit sans numéro, comme avant.
+#[test]
+fn several_blocks_in_one_brief() {
+    let block = |line: usize, text: &str| Block { line, base: vec![text.to_string()], ours: vec![format!("{text} ours")], ..Block::default() };
+    let mut conflict = Conflict {
+        root: PathBuf::from("/nulle/part"),
+        repo: "x".to_string(),
+        path: "a.rs".to_string(),
+        operation: "merge".to_string(),
+        ours: "main".to_string(),
+        theirs: "feature".to_string(),
+        blocks: vec![block(3, "un"), block(40, "deux")],
+    };
+    let brief = conflict.brief();
+    assert!(brief.contains("File: a.rs, 2 blocks to resolve. Call propose once for each, with its number."), "{brief}");
+    assert!(brief.contains("=== Block 1, at line 3\n\n--- BASE (1 lines)\nun\n"), "{brief}");
+    assert!(brief.contains("=== Block 2, at line 40\n\n--- BASE (1 lines)\ndeux\n"), "{brief}");
+    conflict.blocks.truncate(1);
+    let brief = conflict.brief();
+    assert!(brief.contains("File: a.rs, block at line 3.") && !brief.contains("=== Block"), "{brief}");
+    // La consigne dit comment répondre à plusieurs, et l'outil porte le numéro.
+    assert!(brief::system().contains("call propose once per block"));
+    let propose = tools::offers().into_iter().find(|offer| offer.name == tools::PROPOSE).expect("propose");
+    assert!(propose.params["properties"]["block"].is_object());
+}
+
+/// L'échange à plusieurs blocs, sans réseau : le modèle fouille une fois, puis
+/// propose bloc par bloc ; on lui dit ce qu'il reste, et tout s'arrête quand
+/// chaque bloc a la sienne.
+#[test]
+fn a_talk_about_several_blocks() {
+    let dir = repo("talk");
+    let block = |line: usize| Block { line, ours: vec!["a".to_string()], theirs: vec!["b".to_string()], ..Block::default() };
+    let conflict = Conflict {
+        root: dir.clone(),
+        repo: "x".to_string(),
+        path: "un.txt".to_string(),
+        operation: "merge".to_string(),
+        ours: "main".to_string(),
+        theirs: "feature".to_string(),
+        blocks: vec![block(1), block(9), block(20)],
+    };
+    let model = model(Wire::OpenAi);
+    let (say, heard) = std::sync::mpsc::channel();
+    let call = |id: &str, name: &str, args: Value| Call { id: id.to_string(), name: name.to_string(), args };
+    let said = |calls: Vec<Call>| Said { text: String::new(), calls };
+    let last = |talk: &Talk| match talk.turns.last() {
+        Some(Turn::Result { text, .. }) | Some(Turn::Ask(text)) => text.clone(),
+        other => panic!("un résultat était attendu, pas {other:?}"),
+    };
+    let mut talk = Talk::new(&conflict, &model, Some("  garde leur refonte "));
+    assert!(matches!(&talk.turns[0], Turn::Ask(brief) if brief.ends_with("The reader adds: garde leur refonte\n")));
+
+    // Il regarde d'abord : l'outil tourne, et l'écran sait ce qu'il fait.
+    assert_eq!(talk.hear(said(vec![call("c1", "grep", json!({ "pattern": "beta" }))]), &say), Ok(false));
+    assert!(last(&talk).contains("deux.txt:1:beta"));
+    assert!(matches!(heard.try_recv(), Ok(Step::Doing(what)) if what == "grep beta"));
+
+    // Deux propositions d'un coup, dans le désordre : chacune va à son bloc.
+    let two = said(vec![
+        call("p3", tools::PROPOSE, json!({ "block": 3, "lines": ["trois"], "why": "w3" })),
+        call("p1", tools::PROPOSE, json!({ "block": 1, "lines": ["un"], "why": "w1" })),
+    ]);
+    assert_eq!(talk.hear(two, &say), Ok(false));
+    assert_eq!(last(&talk), "Noted. Still to resolve: block 2.");
+
+    // Un numéro qui n'existe pas, puis une proposition sans lignes : il se reprend.
+    assert_eq!(talk.hear(said(vec![call("p9", tools::PROPOSE, json!({ "block": 9, "lines": [] }))]), &say), Ok(false));
+    assert_eq!(last(&talk), "there is no block 9: the blocks are numbered 1 to 3");
+    assert_eq!(talk.hear(said(vec![call("p0", tools::PROPOSE, json!({ "block": 2 }))]), &say), Ok(false));
+    assert!(last(&talk).starts_with("propose was called without lines"));
+
+    // S'il s'arrête de parler, on lui rappelle ce qui manque — une fois.
+    assert_eq!(talk.hear(Said { text: "voilà".to_string(), calls: Vec::new() }, &say), Ok(false));
+    assert_eq!(last(&talk), "Call propose for each block still to resolve: block 2.");
+
+    // Sans numéro, la proposition va au premier bloc qui attend : le dernier ici.
+    assert_eq!(talk.hear(said(vec![call("p2", tools::PROPOSE, json!({ "lines": ["deux"], "why": "w2" }))]), &say), Ok(true));
+    assert_eq!(last(&talk), "Noted. Every block has its proposal.");
+    let made = talk.proposals();
+    assert_eq!(made.iter().map(|proposal| (proposal.block, proposal.lines[0].as_str())).collect::<Vec<_>>(), [(0, "un"), (1, "deux"), (2, "trois")]);
+    // Chacune sait ce que le modèle avait regardé avant de la faire.
+    assert!(made.iter().all(|proposal| proposal.looked == ["grep beta"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Le modèle qui s'arrête en route laisse ce qu'il a fait : mieux vaut deux
+/// propositions sur trois que rien. Sans aucune, c'est une erreur.
+#[test]
+fn a_talk_that_stops_halfway() {
+    let conflict = Conflict {
+        root: PathBuf::from("/nulle/part"),
+        repo: "x".to_string(),
+        path: "a.rs".to_string(),
+        operation: "merge".to_string(),
+        ours: "main".to_string(),
+        theirs: "feature".to_string(),
+        blocks: vec![Block::default(), Block::default()],
+    };
+    let model = model(Wire::OpenAi);
+    let (say, _heard) = std::sync::mpsc::channel();
+    let silent = || Said { text: "je ne sais pas".to_string(), calls: Vec::new() };
+
+    let mut talk = Talk::new(&conflict, &model, None);
+    assert_eq!(talk.hear(silent(), &say), Ok(false));
+    assert_eq!(talk.hear(silent(), &say), Err("je ne sais pas".to_string()));
+
+    let mut talk = Talk::new(&conflict, &model, None);
+    let one = Call { id: "p".to_string(), name: tools::PROPOSE.to_string(), args: json!({ "block": 2, "lines": ["x"], "why": "" }) };
+    assert_eq!(talk.hear(Said { text: String::new(), calls: vec![one] }, &say), Ok(false));
+    assert_eq!(talk.hear(silent(), &say), Ok(false));
+    assert_eq!(talk.hear(silent(), &say), Ok(true), "ce qui est fait reste bon à prendre");
+    assert_eq!(talk.proposals().len(), 1);
 }

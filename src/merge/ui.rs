@@ -13,7 +13,7 @@ use crate::kit::paint::{
     draw_flash, draw_help, draw_panel, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
-use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, Pick, Review, SCROLL_MARGIN, Sheet};
+use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, MAX_BLOCKS, Pick, Review, SCROLL_MARGIN, Sheet};
 use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
@@ -95,7 +95,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_rule(buf, app, cols, Rect::new(area.x, area.y + 1, area.width, 1));
 
     // La proposition ne se teinte que dans le fichier où elle est.
-    let proposed = app.review.as_ref().filter(|review| review.file == app.current).map(|review| review.seg);
+    let proposed = match app.review.as_ref().filter(|review| review.file == app.current) {
+        Some(review) => Segs::of(review.open()),
+        None => Segs::default(),
+    };
     let cursor = app.sheet().map(|sheet| (sheet.row, sheet.col));
     let pick = app.pick.zip(cursor).map(|(pick, (row, col))| (pick, row, col));
     // Le bloc en cours de résolution, s'il est dans ce fichier.
@@ -103,7 +106,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .pending
         .as_ref()
         .filter(|pending| pending.file == app.current)
-        .map(|pending| (pending.seg, pending.ask.frame()));
+        .map(|pending| (Segs::of(pending.segs.iter().copied()), pending.ask.frame()));
     let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed, pick, working, plain: app.plain };
     // Le fichier ouvert, ou ce qui tient lieu de document : un refus, ou la fin.
     let (message, caret) = match app.files.get_mut(app.current).map(|file| &mut file.state) {
@@ -212,6 +215,29 @@ fn draw_rule(buf: &mut Buffer, app: &App, cols: Columns, area: Rect) {
     title(buf, (cols.mid.0, state_x), "result", &file.entry.path);
 }
 
+/// Quelques blocs, sans allocation : une demande n'en porte jamais plus, et la
+/// vue se copie d'une fonction à l'autre.
+#[derive(Clone, Copy, Default)]
+struct Segs {
+    list: [usize; MAX_BLOCKS],
+    len: usize,
+}
+
+impl Segs {
+    fn of(segs: impl Iterator<Item = usize>) -> Segs {
+        let mut found = Segs::default();
+        for seg in segs.take(MAX_BLOCKS) {
+            found.list[found.len] = seg;
+            found.len += 1;
+        }
+        found
+    }
+
+    fn has(&self, seg: usize) -> bool {
+        self.list[..self.len].contains(&seg)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct View {
     wrap: bool,
@@ -219,11 +245,11 @@ struct View {
     syntax: bool,
     /// Sélection en cours, et le curseur qui en tient l'autre bout.
     pick: Option<(Pick, usize, usize)>,
-    /// Bloc que le modèle tient, et l'image du sablier.
-    working: Option<(usize, usize)>,
+    /// Blocs que le modèle tient, et l'image du sablier.
+    working: Option<(Segs, usize)>,
     plain: bool,
-    /// Bloc où se trouve la proposition à l'examen, s'il est dans ce fichier.
-    proposed: Option<usize>,
+    /// Blocs dont la proposition attend son sort, s'ils sont dans ce fichier.
+    proposed: Segs,
 }
 
 /// Fonds des blocs, selon que la coloration syntaxique est active.
@@ -476,11 +502,11 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         let bar = if row.seg == current_seg && seg.kind != Kind::Equal { Style::new().fg(ACCENT) } else { dim };
         let studied = studied.iter().find(|(seg, ..)| *seg == row.seg);
         let easy = studied.is_some_and(|(_, simple, _)| *simple);
-        let proposed = view.proposed == Some(row.seg);
+        let proposed = view.proposed.has(row.seg);
         // Le bloc que le modèle tient : les deux côtés gardent leurs couleurs,
         // le résultat prend déjà celle de la proposition qui y arrivera, et tout
         // s'efface d'un ton le temps de l'attente.
-        let working = view.working.is_some_and(|(seg, _)| seg == row.seg);
+        let working = view.working.is_some_and(|(segs, _)| segs.has(row.seg));
         // Ce que cette rangée a changé dans chaque colonne, et la ligne de la
         // base qu'elle remplace : de quoi n'en teinter que les mots qui diffèrent.
         let touched = |column: usize| -> (bool, &[String], Option<usize>) {
@@ -628,22 +654,44 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
     // Le modèle travaille : ce qu'il fait, et depuis quand.
     if let Some(pending) = &app.pending {
         let ask = &pending.ask;
-        let text = format!("asking {} · {} · {}s · Esc gives it up", ask.model, ask.doing, ask.waited());
+        let about = match ask.blocks {
+            1 => String::new(),
+            blocks => format!(" about {blocks} conflicts"),
+        };
+        let text = format!("asking {}{about} · {} · {}s · Esc gives it up", ask.model, ask.doing, ask.waited());
         put(buf, area.x + 1, area.y, end, &text, base.fg(ACCENT).add_modifier(Modifier::BOLD));
         return;
     }
     // Une proposition attend son sort : rien n'est décidé tant qu'on n'a pas répondu.
     if let Some(review) = &app.review {
+        let several = review.items.len() > 1;
         let mut text = match review.count() {
             1 => "proposal".to_string(),
             count => format!("proposal {}/{count}", review.rank()),
         };
-        if !review.proposal.confidence.is_empty() {
-            text.push_str(&format!(" ({} confidence)", review.proposal.confidence));
+        // À plusieurs, la ligne dit d'abord lequel on regarde, et se fait
+        // brève : il y a plus de touches à rappeler dans la même largeur.
+        let confidence = &review.item().proposal.confidence;
+        match (confidence.is_empty(), several) {
+            (true, _) => {}
+            (false, false) => text.push_str(&format!(" ({confidence} confidence)")),
+            (false, true) => text.push_str(&format!(" ({confidence})")),
         }
-        text.push_str(" · Enter keeps it · Esc refuses · e why");
-        if review.count() > 1 {
-            text.push_str(" · Tab another idea");
+        let ideas = review.count() > 1;
+        match several {
+            false => {
+                text.push_str(" · Enter keeps it · Esc refuses · e why");
+                if ideas {
+                    text.push_str(" · Tab another idea");
+                }
+            }
+            true => {
+                text = format!("block {}/{} · {text} · Enter keeps · Esc refuses · e why", review.at + 1, review.items.len());
+                if ideas {
+                    text.push_str(" · Tab idea");
+                }
+                text.push_str(" · n N others · Alt+Enter keeps all");
+            }
         }
         put(buf, area.x + 1, area.y, end, &text, base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD));
         return;
@@ -703,7 +751,7 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
 /// vérifier ailleurs, les autres idées, et ce que le modèle a regardé pour le
 /// dire. C'est de quoi juger sans relire tout le dépôt.
 fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
-    let proposal = &review.proposal;
+    let (proposal, chosen) = (&review.item().proposal, review.item().idea);
     let room = (area.width.saturating_sub(10)).min(80) as usize;
     // Chaque ligne : son retrait, et si c'est un titre.
     let mut lines: Vec<(bool, String)> = Vec::new();
@@ -713,13 +761,13 @@ fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
         }
         lines.push((true, text.to_string()));
     };
-    let idea = review.idea.and_then(|at| proposal.ideas.get(at));
+    let idea = chosen.and_then(|at| proposal.ideas.get(at));
     let what = match idea {
         Some(idea) => format!("{} · {}/{}", idea.label, review.rank(), review.count()),
         None => format!("the model's own proposal · 1/{}", review.count()),
     };
     lines.push((true, what));
-    lines.extend(fold(proposal.why(review.idea), room).into_iter().map(|line| (false, line)));
+    lines.extend(fold(proposal.why(chosen), room).into_iter().map(|line| (false, line)));
     if !proposal.notes.is_empty() {
         title(&mut lines, "To check");
         for note in &proposal.notes {
@@ -731,7 +779,7 @@ fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
     if !proposal.ideas.is_empty() {
         title(&mut lines, "Other ideas · Tab");
         for (at, other) in proposal.ideas.iter().enumerate() {
-            let here = review.idea == Some(at);
+            let here = chosen == Some(at);
             lines.push((false, format!("{} {}", if here { "›" } else { " " }, other.label)));
         }
     }
@@ -787,8 +835,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("> <", "Take ours / theirs, or click » «; the other then adds up"),
     ("Space", "Keep the result as it is: the conflict is settled"),
     ("m M", "Merge a simple conflict word to word / all of the file"),
-    ("Ctrl+S", "Write the result to the file"),
-    ("S", "Write it and stage the file (git add): conflict resolved"),
+    ("Ctrl+S  S", "Write the result to the file / and stage it (git add)"),
     ("R", "Read the conflicts again from git"),
     ("", ""),
     ("", "Editing the result · Esc goes back to normal mode"),
@@ -796,11 +843,12 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("o O  Enter", "Insert on a new line below / above; Enter: at the cursor"),
     ("dd  x", "Delete the line / the character; u undoes, Ctrl+R redoes"),
     ("yy  p P", "Copy the line · paste it after / before"),
-    ("v  V", "Select by characters / by lines: y copies, d cuts"),
+    ("v  V", "Select: y copies, d cuts; > < Space m act on its blocks"),
     ("", ""),
     ("", "Model"),
-    ("Alt+M", "Ask the model to resolve the conflict · with Shift: add a note"),
-    ("Enter Esc", "Keep / refuse its proposal · e why · Tab another idea"),
+    ("Alt+M", "Ask the model: this conflict, or those selected; Shift: all"),
+    ("Alt+N", "The same, after a note for the model"),
+    ("Enter Esc", "Keep / refuse a proposal · e why · Tab idea · n N the others"),
     ("", ""),
     ("", "Other"),
     ("z  ? q", "Wrap or cut the long lines · this panel · quit"),

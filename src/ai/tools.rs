@@ -78,10 +78,11 @@ pub fn offers() -> Vec<Offer> {
         },
         Offer {
             name: PROPOSE,
-            about: "Your answer, once and for all: the lines that resolve the conflict, and why.",
+            about: "Your answer for one block: the lines that resolve it, and why. Call it once per block.",
             params: json!({
                 "type": "object",
                 "properties": {
+                    "block": { "type": "integer", "description": "the number of the block these lines resolve, when several were given" },
                     "lines": {
                         "type": "array",
                         "items": { "type": "string" },

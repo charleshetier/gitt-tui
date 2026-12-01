@@ -76,6 +76,8 @@ The result is edited as in vi, with the cursor of the terminal: a block over the
 
 Copying and pasting follow vi as well, and the register is shared with the system clipboard: what you copy here pastes elsewhere, and what you copied elsewhere pastes here. `yy` copies the line, `p` and `P` paste it after or before, `v` and `V` select by characters or by whole lines — the motion keys extend the selection, `y` copies it, `d` or `x` cuts it, `Esc` drops it. A paste knows what it holds: lines land between two lines, a piece of a line lands inside one. `dd` and `x` fill the register too, as they do in vi. `Ctrl+V` pastes wherever you are, insert mode and the search bar included.
 
+A selection also names blocks. With one in place, `>`, `<`, `Space` and `m` act on every block it crosses instead of the one under the cursor — *take ours in these four* is three keys, and one step to undo.
+
 Without a system clipboard — a remote session, a terminal with no display server — the register still works between the three tools of one window, and the status bar says so rather than failing quietly.
 
 `Ctrl+S` writes the result to the file and nothing more. `S` writes it and stages the file (`git add`), which tells git its conflict is resolved, then opens the next file that still waits; it refuses while a conflict of the file is not settled. When every file is staged, the tool says how to conclude: `git commit` for a merge, `git rebase --continue` for a rebase. Quitting asks first when a result is not written.
@@ -95,13 +97,19 @@ While it works, the block belongs to it: its result turns violet, a spinner runs
 - `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere, a file the change should follow — and what it read to say so.
 - `Tab` cycles through its other ideas, when the choice depends on something only you know. Each one lands in the result in turn, so you compare the code, not the description.
 - `Alt+M` again, on a proposal, refuses it and asks afresh.
-- `Alt+Shift+M` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
+- `Alt+N` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
 
-The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays usable: move, read, settle another conflict.
+**Several conflicts in one request.** Two conflicts of a file usually have one cause — a rename, a changed signature — and a model that sees them together resolves them better, and for less, than two requests that each rediscover it. So `Alt+M` asks about every pending conflict a `v` or `V` selection crosses, and `Alt+Shift+M` about all those of the file, as `M` follows `m`; `Alt+Shift+N` is the note for the whole file. They go out numbered, in a single conversation: the model looks once, then proposes block by block. One request carries eight blocks at most; past that the wait grows and the answers lose their edge, and the tool says so instead of sending.
+
+The proposals come back together and are judged one at a time. The status bar says which one you are on — `block 2/3` — and the cursor goes to it; `Enter` keeps it and moves to the next, `Esc` hands that one block back to its conflict without touching the others, `n` and `N` look at another before deciding, and `Alt+Enter` keeps all that are left. If the model stopped halfway, what it did propose is still yours to judge, and the tool says how many are missing. `u` undoes the whole review in one step.
+
+While proposals are open nothing else writes to the result: each idea you try is laid over the result as it was before, and an edit made in between would be lost without a word. Decide, then edit.
+
+The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays readable: move, search, copy, change file.
 
 What leaves your machine: the block in its three versions, the lines around it, the commit subjects of that file, and whatever the model then asks to read. A local server (LM Studio, Ollama) keeps all of it on the machine; a hosted provider does not. There is no model configured until you write one in `providers.json`, and `Alt+M` says so rather than guessing one.
 
-A terminal sends `Alt+M` as an escape sequence, which every terminal of Linux and Windows does; on macOS, Terminal.app needs *Use Option as Meta key*, or another key in `keys.json` — `"gitmerge": { "propose": "!", "propose-with-a-note": "alt+!" }` works without rebuilding anything.
+A terminal sends `Alt+M` as an escape sequence, which every terminal of Linux and Windows does; on macOS, Terminal.app needs *Use Option as Meta key*, or another key in `keys.json` — `"gitmerge": { "propose": "!", "propose-all": "alt+!" }` works without rebuilding anything.
 
 The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this.
 
@@ -148,7 +156,7 @@ The action names are those of `gitlog` and `gitchange`:
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-with-a-note`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note`
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 

@@ -651,6 +651,7 @@ fn a_proposal_is_reviewed_before_it_counts() {
     let before = text(&app);
     let seg = app.sheet().unwrap().pos().seg;
     let proposal = Proposal {
+        block: 0,
         lines: vec!["TWO ours and theirs".to_string()],
         why: "Both sides renamed the same line, for the same reason.".to_string(),
         confidence: "high".to_string(),
@@ -663,7 +664,7 @@ fn a_proposal_is_reviewed_before_it_counts() {
         model: "lmstudio/petit".to_string(),
         looked: vec!["grep TWO".to_string()],
     };
-    app.open_review(0, seg, proposal);
+    app.open_review(0, &[seg], vec![proposal]);
 
     // La proposition est dans le résultat, et la ligne d'état dit ce qui l'attend.
     assert!(text(&app).contains("TWO ours and theirs"), "{}", text(&app));
@@ -710,7 +711,7 @@ fn an_accepted_proposal_is_an_edit_like_any_other() {
     let before = text(&app);
     let seg = app.sheet().unwrap().pos().seg;
     let proposal = Proposal { lines: vec!["TWO settled".to_string()], why: "both meant the same".to_string(), ..Proposal::default() };
-    app.open_review(0, seg, proposal);
+    app.open_review(0, &[seg], vec![proposal]);
     assert_eq!(colour_of(&mut app, "TWO settled"), Some(Color::Indexed(54)));
     key(&mut app, KeyCode::Enter);
     assert!(app.review.is_none());
@@ -740,12 +741,12 @@ fn asking_without_a_model_says_so() {
     assert!(shown.contains("No conflict under the cursor"), "{shown}");
 }
 
-/// `Alt+Maj+M` écrit une consigne de plus avant de demander.
+/// `Alt+N` écrit une consigne de plus avant de demander.
 #[test]
 fn a_note_can_be_added_to_the_ask() {
     let dir = make_conflict("note", &[]);
     let mut app = open(&dir);
-    alt(&mut app, 'M');
+    alt(&mut app, 'n');
     press(&mut app, "garde leur refonte");
     let shown = screen(&mut app, 120, 16);
     assert!(shown.contains("note for the model:") && shown.contains("garde leur refonte"), "{shown}");
@@ -908,4 +909,152 @@ fn the_result_is_read_only_while_the_model_works() {
     press(&mut app, "n");
     press(&mut app, ">");
     assert_ne!(text(&app), before, "le résultat se modifie de nouveau");
+}
+
+/// Un fichier à deux conflits, ouvert, et les blocs de ces conflits.
+fn two_conflicts(name: &str) -> (App, Vec<usize>) {
+    let base = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+    let ours = "a\nB ours\nc\nd\ne\nf\ng\nH ours\ni\n";
+    let theirs = "a\nB theirs\nc\nd\ne\nf\ng\nH theirs\ni\n";
+    let dir = make_conflict(name, &[("pair.txt", base, Some(ours), Some(theirs))]);
+    let mut app = open(&dir);
+    while !app.file().is_some_and(|file| file.entry.path.ends_with("pair.txt")) {
+        app.apply(Action::File(1));
+    }
+    let doc = &app.sheet().unwrap().doc;
+    let segs: Vec<usize> = (0..doc.segs.len()).filter(|seg| doc.segs[*seg].kind == Kind::Conflict).collect();
+    assert_eq!(segs.len(), 2, "deux conflits distincts");
+    (app, segs)
+}
+
+fn proposal_for(block: usize, line: &str) -> Proposal {
+    Proposal { block, lines: vec![line.to_string()], why: format!("why {line}"), ..Proposal::default() }
+}
+
+/// Plusieurs propositions s'examinent l'une après l'autre : chacune se garde ou
+/// se refuse sans toucher aux autres, et l'examen entier se défait.
+#[test]
+fn several_proposals_are_judged_one_by_one() {
+    let (mut app, segs) = two_conflicts("several");
+    let file = app.current;
+    let before = text(&app);
+    // Dans le désordre : chaque proposition retrouve son bloc par son rang.
+    app.open_review(file, &segs, vec![proposal_for(1, "H both"), proposal_for(0, "B both")]);
+    let shown = screen(&mut app, 120, 16);
+    assert!(text(&app).contains("B both") && text(&app).contains("H both"), "{}", text(&app));
+    assert!(shown.contains("block 1/2 · proposal"), "{shown}");
+    assert!(shown.contains("n N others") && shown.contains("Alt+Enter keeps all"), "{shown}");
+    assert_eq!(colour_of(&mut app, "B both"), Some(Color::Indexed(54)));
+    assert_eq!(colour_of(&mut app, "H both"), Some(Color::Indexed(54)));
+    assert_eq!(app.sheet().unwrap().line(), Some("B both"), "le curseur est sur la première");
+
+    // Rien ne s'écrit tant qu'on n'a pas tranché : une retouche se perdrait.
+    let reviewed = text(&app);
+    press(&mut app, "x");
+    assert_eq!(text(&app), reviewed);
+    assert!(screen(&mut app, 120, 16).contains("Decide on the proposal first"));
+
+    // `n` et `N` vont de l'une à l'autre, le curseur avec.
+    press(&mut app, "n");
+    assert!(screen(&mut app, 120, 16).contains("block 2/2"));
+    assert_eq!(app.sheet().unwrap().line(), Some("H both"));
+    press(&mut app, "N");
+    assert!(screen(&mut app, 120, 16).contains("block 1/2"));
+
+    // Garder la première passe à la seconde, qui seule reste en violet.
+    key(&mut app, KeyCode::Enter);
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("block 2/2") && shown.contains("here is the next one"), "{shown}");
+    assert_ne!(colour_of(&mut app, "B both"), Some(Color::Indexed(54)));
+    assert_eq!(colour_of(&mut app, "H both"), Some(Color::Indexed(54)));
+
+    // Refuser la seconde rend son bloc au conflit, sans toucher à la première.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.review.is_none(), "tout est jugé : l'examen se referme");
+    assert!(text(&app).contains("B both") && !text(&app).contains("H both"), "{}", text(&app));
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 1);
+    assert!(screen(&mut app, 120, 16).contains("1 kept, 1 refused"));
+
+    // `u` ramène la proposition refusée, puis défait l'examen entier.
+    press(&mut app, "u");
+    assert!(text(&app).contains("H both"));
+    press(&mut app, "u");
+    assert_eq!(text(&app), before);
+}
+
+/// `Alt+Entrée` garde tout ce qui attend ; redemander refuse tout d'abord.
+#[test]
+fn keeping_or_refusing_every_proposal_at_once() {
+    let (mut app, segs) = two_conflicts("at-once");
+    let file = app.current;
+    let before = text(&app);
+    let both = || vec![proposal_for(0, "B both"), proposal_for(1, "H both")];
+
+    app.open_review(file, &segs, both());
+    assert!(app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    assert!(app.review.is_none());
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 0);
+    assert!(screen(&mut app, 120, 16).contains("2 proposals kept"));
+    press(&mut app, "u");
+    assert_eq!(text(&app), before, "un seul pas défait les deux");
+
+    // `Alt+M` sur un examen en cours : tout est refusé, puis la demande repart
+    // — et bute ici sur l'absence de modèle, ce qui suffit à le voir.
+    app.open_review(file, &segs, both());
+    alt(&mut app, 'm');
+    assert!(app.review.is_none());
+    assert_eq!(text(&app), before);
+    assert!(screen(&mut app, 120, 16).contains("no model configured"));
+
+    // Une réponse incomplète se dit, et s'examine pour ce qu'elle a.
+    app.open_review(file, &segs, vec![proposal_for(1, "H both")]);
+    let shown = screen(&mut app, 120, 16);
+    assert!(shown.contains("1 of 2 conflicts got a proposal"), "{shown}");
+    assert!(text(&app).contains("H both") && !text(&app).contains("B both"));
+}
+
+/// Une sélection désigne plusieurs blocs : `>`, `<` et `Espace` valent alors
+/// pour chacun, en un seul pas, et `Alt+M` ne demande que ceux-là.
+#[test]
+fn a_selection_names_several_blocks() {
+    let (mut app, _) = two_conflicts("named");
+    let before = text(&app);
+
+    press(&mut app, "gVG");
+    press(&mut app, ">");
+    assert!(text(&app).contains("B ours") && text(&app).contains("H ours"), "{}", text(&app));
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 0);
+    assert!(app.pick.is_none(), "la sélection a servi");
+    assert!(screen(&mut app, 120, 16).contains("Took ours in 2 blocks"));
+    press(&mut app, "u");
+    assert_eq!(text(&app), before, "un seul pas à défaire");
+
+    // Une sélection qui ne couvre que le second conflit ne prend que lui.
+    press(&mut app, "GV");
+    press(&mut app, "kk<");
+    assert!(text(&app).contains("H theirs") && !text(&app).contains("B theirs"), "{}", text(&app));
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 1);
+    press(&mut app, "u");
+
+    // `Espace` tient pour réglés ceux de la sélection.
+    press(&mut app, "gVG");
+    press(&mut app, " ");
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 0);
+    assert!(screen(&mut app, 120, 16).contains("Kept 2 results as they are"));
+    press(&mut app, "u");
+    assert_eq!(app.sheet().unwrap().doc.unresolved(), 2);
+
+    // `Alt+M` sur une sélection sans conflit le dit ; `Alt+Maj+M` prend tout le
+    // fichier et va jusqu'à la demande — qui bute ici sur l'absence de modèle.
+    press(&mut app, "gV");
+    alt(&mut app, 'm');
+    assert!(screen(&mut app, 120, 16).contains("No pending conflict in the selection"));
+    key(&mut app, KeyCode::Esc);
+    alt(&mut app, 'M');
+    assert!(screen(&mut app, 120, 16).contains("no model configured"));
+    // Sans conflit à régler, tout le fichier n'a rien à demander.
+    press(&mut app, "gVG");
+    press(&mut app, ">");
+    alt(&mut app, 'M');
+    assert!(screen(&mut app, 120, 16).contains("No conflict left to resolve in this file"));
 }

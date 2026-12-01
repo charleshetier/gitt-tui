@@ -21,8 +21,10 @@ use serde_json::Value;
 use crate::ai::brief::Conflict;
 use crate::ai::client::{Call, Model, Said, Turn};
 
-/// Allers-retours accordés au modèle avant qu'on renonce.
+/// Allers-retours accordés au modèle avant qu'on renonce, pour un bloc ; et
+/// le plafond, quel que soit leur nombre.
 const ROUNDS: usize = 8;
+const MAX_ROUNDS: usize = 20;
 
 /// Durée d'une image du sablier, en millisecondes.
 const FRAME: u64 = 120;
@@ -38,6 +40,8 @@ pub struct Idea {
 /// Ce que le modèle propose : les lignes du bloc, et de quoi en juger.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proposal {
+    /// Rang du bloc qu'elle règle, parmi ceux de la demande.
+    pub block: usize,
     pub lines: Vec<String>,
     pub why: String,
     /// `high`, `medium`, `low`, tel que le modèle le dit ; vide s'il se tait.
@@ -72,7 +76,7 @@ impl Proposal {
 enum Step {
     /// Un outil vient d'être appelé : de quoi montrer ce qui se passe.
     Doing(String),
-    Done(Result<Proposal, String>),
+    Done(Result<Vec<Proposal>, String>),
 }
 
 /// Une demande en cours. L'écran la garde, l'interroge à chaque tour de boucle,
@@ -81,6 +85,8 @@ pub struct Ask {
     from: Receiver<Step>,
     /// Modèle interrogé, pour le dire à l'écran.
     pub model: String,
+    /// Nombre de blocs posés dans la demande.
+    pub blocks: usize,
     /// Ce qu'il est en train de faire.
     pub doing: String,
     pub since: Instant,
@@ -96,7 +102,8 @@ impl Ask {
         let model = Model::from_config()?;
         let (to, from) = mpsc::channel();
         let doing = "reading the conflict".to_string();
-        let ask = Ask { model: model.label(), shown: doing.clone(), doing, since: Instant::now(), beat: 0, from };
+        let blocks = conflict.blocks.len();
+        let ask = Ask { model: model.label(), blocks, shown: doing.clone(), doing, since: Instant::now(), beat: 0, from };
         let say = to.clone();
         std::thread::spawn(move || {
             let answer = work(&model, &conflict, note.as_deref(), &say);
@@ -106,8 +113,9 @@ impl Ask {
         Ok(ask)
     }
 
-    /// Avance la demande sans attendre : la proposition quand elle est là.
-    pub fn poll(&mut self) -> Option<Result<Proposal, String>> {
+    /// Avance la demande sans attendre : les propositions quand elles sont là,
+    /// une par bloc réglé — il peut en manquer si le modèle s'est arrêté en route.
+    pub fn poll(&mut self) -> Option<Result<Vec<Proposal>, String>> {
         loop {
             match self.from.try_recv() {
                 Ok(Step::Doing(what)) => self.doing = what,
@@ -133,6 +141,7 @@ impl Ask {
         std::mem::forget(to);
         Ask {
             model: "lmstudio/petit".to_string(),
+            blocks: 1,
             doing: "reading the conflict".to_string(),
             shown: String::new(),
             since: Instant::now(),
@@ -158,45 +167,118 @@ impl Ask {
     }
 }
 
-/// La conversation, du dossier à la proposition.
-fn work(model: &Model, conflict: &Conflict, note: Option<&str>, say: &Sender<Step>) -> Result<Proposal, String> {
+/// La conversation, du dossier aux propositions.
+fn work(model: &Model, conflict: &Conflict, note: Option<&str>, say: &Sender<Step>) -> Result<Vec<Proposal>, String> {
     let offers = tools::offers();
     let system = brief::system();
-    let mut brief = conflict.brief();
-    if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
-        brief.push_str(&format!("\nThe reader adds: {note}\n"));
+    let mut talk = Talk::new(conflict, model, note);
+    // Chaque bloc de plus donne droit à deux allers-retours de plus.
+    let rounds = (ROUNDS + 2 * conflict.blocks.len().saturating_sub(1)).min(MAX_ROUNDS);
+    for _ in 0..rounds {
+        let said = client::send(model, &system, &talk.turns, &offers)?;
+        if talk.hear(said, say)? {
+            return Ok(talk.proposals());
+        }
     }
-    let mut turns = vec![Turn::Ask(brief)];
-    let mut looked: Vec<String> = Vec::new();
-    let mut nudged = false;
-    for _ in 0..ROUNDS {
-        let said = client::send(model, &system, &turns, &offers)?;
-        if let Some(call) = said.calls.iter().find(|call| call.name == tools::PROPOSE) {
-            return proposal(call, model, looked);
+    // Ce qui est réglé reste bon à prendre, même si tout ne l'est pas.
+    match talk.found.iter().any(Option::is_some) {
+        true => Ok(talk.proposals()),
+        false => Err(format!("the model kept looking after {rounds} rounds, without proposing anything")),
+    }
+}
+
+/// Un échange en cours avec le modèle : ce qui s'est dit, ce qu'il a regardé,
+/// et ce qu'il a proposé pour chaque bloc.
+struct Talk<'a> {
+    conflict: &'a Conflict,
+    model: &'a Model,
+    turns: Vec<Turn>,
+    looked: Vec<String>,
+    found: Vec<Option<Proposal>>,
+    nudged: bool,
+}
+
+impl<'a> Talk<'a> {
+    fn new(conflict: &'a Conflict, model: &'a Model, note: Option<&str>) -> Talk<'a> {
+        let mut brief = conflict.brief();
+        if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
+            brief.push_str(&format!("\nThe reader adds: {note}\n"));
         }
-        // Rien à faire : on le lui redemande une fois, puis on renonce.
-        if said.calls.is_empty() {
-            if nudged {
-                return Err(match said.text.trim().is_empty() {
-                    true => "the model proposed nothing".to_string(),
-                    false => said.text.trim().chars().take(300).collect(),
-                });
-            }
-            nudged = true;
-            turns.push(Turn::Model { text: said.text, calls: Vec::new() });
-            turns.push(Turn::Ask("Call propose with the lines that resolve the block.".to_string()));
-            continue;
-        }
+        Talk { conflict, model, turns: vec![Turn::Ask(brief)], looked: Vec::new(), found: vec![None; conflict.blocks.len()], nudged: false }
+    }
+
+    /// Prend une réponse du modèle : fait ce qu'il demande, range ce qu'il
+    /// propose. Vrai quand l'échange est fini.
+    fn hear(&mut self, said: Said, say: &Sender<Step>) -> Result<bool, String> {
         let Said { text, calls } = said;
-        turns.push(Turn::Model { text, calls: calls.clone() });
+        // Rien à faire : on le lui redemande une fois, puis on s'en tient à ce
+        // qu'on a — et s'il n'y a rien, on renonce.
+        if calls.is_empty() {
+            if self.nudged {
+                return match (self.found.iter().any(Option::is_some), text.trim().is_empty()) {
+                    (true, _) => Ok(true),
+                    (false, true) => Err("the model proposed nothing".to_string()),
+                    (false, false) => Err(text.trim().chars().take(300).collect()),
+                };
+            }
+            self.nudged = true;
+            self.turns.push(Turn::Model { text, calls: Vec::new() });
+            self.turns.push(Turn::Ask(match self.found.len() {
+                1 => "Call propose with the lines that resolve the block.".to_string(),
+                _ => format!("Call propose for each block still to resolve: {}.", self.left()),
+            }));
+            return Ok(false);
+        }
+        self.turns.push(Turn::Model { text, calls: calls.clone() });
         for call in &calls {
-            let what = doing(call);
-            let _ = say.send(Step::Doing(what.clone()));
-            looked.push(what);
-            turns.push(Turn::Result { id: call.id.clone(), text: tools::run(&conflict.root, &call.name, &call.args) });
+            let answer = match call.name == tools::PROPOSE {
+                true => self.keep(call),
+                false => {
+                    let what = doing(call);
+                    let _ = say.send(Step::Doing(what.clone()));
+                    self.looked.push(what);
+                    tools::run(&self.conflict.root, &call.name, &call.args)
+                }
+            };
+            self.turns.push(Turn::Result { id: call.id.clone(), text: answer });
+        }
+        Ok(self.found.iter().all(Option::is_some))
+    }
+
+    /// Range une proposition à la place de son bloc, et dit au modèle ce qu'il
+    /// reste. Une proposition mal faite lui revient en clair : il se reprend.
+    fn keep(&mut self, call: &Call) -> String {
+        let total = self.found.len();
+        // Sans numéro, c'est le premier bloc qui attend encore.
+        let at = match call.args.get("block").and_then(Value::as_u64) {
+            Some(number) if (1..=total as u64).contains(&number) => number as usize - 1,
+            Some(number) => return format!("there is no block {number}: the blocks are numbered 1 to {total}"),
+            None => self.found.iter().position(Option::is_none).unwrap_or(0),
+        };
+        match proposal(call, self.model, self.looked.clone()) {
+            Err(why) => why,
+            Ok(mut made) => {
+                made.block = at;
+                self.found[at] = Some(made);
+                match self.found.iter().all(Option::is_some) {
+                    true => "Noted. Every block has its proposal.".to_string(),
+                    false => format!("Noted. Still to resolve: {}.", self.left()),
+                }
+            }
         }
     }
-    Err(format!("the model kept looking after {ROUNDS} rounds, without proposing anything"))
+
+    /// Les blocs sans proposition, dits par leurs numéros.
+    fn left(&self) -> String {
+        let numbers: Vec<String> =
+            self.found.iter().enumerate().filter(|(_, found)| found.is_none()).map(|(at, _)| format!("block {}", at + 1)).collect();
+        numbers.join(", ")
+    }
+
+    /// Les propositions obtenues, dans l'ordre des blocs.
+    fn proposals(self) -> Vec<Proposal> {
+        self.found.into_iter().flatten().collect()
+    }
 }
 
 /// Ce qu'un appel d'outil fait, en quelques mots.
@@ -212,7 +294,7 @@ fn doing(call: &Call) -> String {
 fn proposal(call: &Call, model: &Model, looked: Vec<String>) -> Result<Proposal, String> {
     let args = &call.args;
     let Some(lines) = text_lines(args.get("lines")) else {
-        return Err("the model called propose without any line".to_string());
+        return Err("propose was called without lines: give them as an array of strings, empty if the block goes away".to_string());
     };
     let ideas = args
         .get("alternatives")
@@ -229,6 +311,7 @@ fn proposal(call: &Call, model: &Model, looked: Vec<String>) -> Result<Proposal,
         })
         .unwrap_or_default();
     Ok(Proposal {
+        block: 0,
         lines,
         why: string(args.get("why")),
         confidence: string(args.get("confidence")),

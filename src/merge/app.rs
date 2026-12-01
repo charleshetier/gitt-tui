@@ -4,7 +4,7 @@
 use anyhow::Result;
 use ratatui::layout::{Position, Rect};
 
-use crate::ai::brief::{self, Conflict};
+use crate::ai::brief::{self, Block, Conflict};
 use crate::ai::{Ask, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
@@ -321,8 +321,14 @@ pub enum Action {
     PromptSubmit,
     PromptCancel,
     Click(Position),
-    /// `Alt+M` : demander une proposition au modèle ; avec `Maj`, une consigne de plus.
-    Propose { note: bool },
+    /// `Alt+M` : demander au modèle de régler le conflit sous le curseur, ou
+    /// ceux de la sélection ; `Alt+Maj+M`, tous ceux du fichier. `Alt+N` fait de
+    /// même après une consigne.
+    Propose { note: bool, all: bool },
+    /// `n` / `N` pendant l'examen de plusieurs propositions : passer à une autre.
+    Judge(isize),
+    /// `Alt+Entrée` : garder toutes les propositions encore à juger.
+    AcceptAll,
     /// `Entrée` : garder la proposition à l'examen.
     Accept,
     /// `Échap` : refuser la proposition, ou renoncer à la demande en cours.
@@ -340,34 +346,75 @@ pub enum Action {
 /// Ce qu'on attend d'un modèle : la demande, et le bloc qu'elle vise.
 pub struct Pending {
     pub ask: Ask,
-    /// Fichier et bloc d'alors : le curseur a pu bouger depuis.
+    /// Fichier et blocs d'alors, dans l'ordre de la demande : le curseur a pu
+    /// bouger depuis.
     pub file: usize,
-    pub seg: usize,
+    pub segs: Vec<usize>,
 }
 
-/// Une proposition à l'examen. Elle est déjà dans le résultat, en violet, mais
-/// rien n'est décidé : `Entrée` la garde, `Échap` remet le résultat d'avant.
-pub struct Review {
+/// Blocs qu'une seule demande peut porter. Au-delà, l'attente s'allonge et le
+/// modèle perd en précision : mieux vaut deux demandes.
+pub const MAX_BLOCKS: usize = 8;
+
+/// Le sort d'une proposition pendant l'examen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Encore à juger : elle est dans le résultat, en violet.
+    Open,
+    Kept,
+    Refused,
+}
+
+/// Une proposition, le bloc qu'elle règle, et ce qu'on en a décidé.
+pub struct Item {
     pub proposal: Proposal,
+    pub seg: usize,
     /// L'idée retenue parmi les autres ; aucune, c'est la proposition de tête.
     pub idea: Option<usize>,
+    pub verdict: Verdict,
+}
+
+/// Des propositions à l'examen, une par bloc. Elles sont déjà dans le résultat,
+/// en violet, mais rien n'est décidé : `Entrée` garde celle qu'on regarde,
+/// `Échap` rend à son bloc le résultat d'avant, et l'on passe à la suivante.
+pub struct Review {
+    pub items: Vec<Item>,
+    /// Celle qu'on regarde.
+    pub at: usize,
     pub file: usize,
-    pub seg: usize,
-    /// Le résultat d'avant, pour pouvoir refuser.
+    /// Le résultat d'avant toute proposition : on en repart à chaque fois.
     before: (Snapshot, usize, usize),
     /// Le panneau des raisons est ouvert.
     pub explain: bool,
 }
 
 impl Review {
-    /// Les idées, la proposition de tête comprise : ce que `Tab` fait défiler.
+    /// La proposition qu'on regarde.
+    pub fn item(&self) -> &Item {
+        &self.items[self.at]
+    }
+
+    /// Les idées de la proposition qu'on regarde, celle de tête comprise : ce
+    /// que `Tab` fait défiler.
     pub fn count(&self) -> usize {
-        self.proposal.ideas.len() + 1
+        self.item().proposal.ideas.len() + 1
     }
 
     /// Rang de l'idée retenue, de 1 à `count`.
     pub fn rank(&self) -> usize {
-        self.idea.map_or(0, |at| at + 1) + 1
+        self.item().idea.map_or(0, |at| at + 1) + 1
+    }
+
+    /// Les blocs dont la proposition attend encore son sort.
+    pub fn open(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items.iter().filter(|item| item.verdict == Verdict::Open).map(|item| item.seg)
+    }
+
+    /// La proposition encore à juger la plus proche, dans un sens ou l'autre,
+    /// en faisant le tour.
+    fn next_open(&self, delta: isize) -> Option<usize> {
+        let count = self.items.len() as isize;
+        (1..=count).map(|step| (self.at as isize + step * delta.signum()).rem_euclid(count) as usize).find(|at| self.items[*at].verdict == Verdict::Open)
     }
 }
 
@@ -435,6 +482,8 @@ pub struct App {
     pub asking: Asking,
     /// Sélection en cours dans le résultat.
     pub pick: Option<Pick>,
+    /// La consigne en cours de saisie vaut pour tous les conflits du fichier.
+    note_all: bool,
     /// Demande au modèle en cours, et proposition à l'examen.
     pub pending: Option<Pending>,
     pub review: Option<Review>,
@@ -468,6 +517,7 @@ impl App {
             prompt: None,
             asking: Asking::Find,
             pick: None,
+            note_all: false,
             pending: None,
             review: None,
             before_find: None,
@@ -500,7 +550,7 @@ impl App {
                 Some(answer) => {
                     let Some(pending) = self.pending.take() else { return dirty };
                     match answer {
-                        Ok(proposal) => self.open_review(pending.file, pending.seg, proposal),
+                        Ok(proposals) => self.open_review(pending.file, &pending.segs, proposals),
                         Err(why) => self.flash.set(trim(&why)),
                     }
                     dirty = true;
@@ -579,6 +629,12 @@ impl App {
             self.flash.set("The model is working on this block · Esc gives it up");
             return;
         }
+        // Une proposition à l'examen se juge avant qu'on écrive : elle repart du
+        // résultat d'avant à chaque idée essayée, et une retouche s'y perdrait.
+        if self.review.is_some() && Self::changes(&action) && !matches!(action, Action::Accept) {
+            self.flash.set("Decide on the proposal first: Enter keeps it, Esc refuses it");
+            return;
+        }
         // Une question attend sa réponse : toute autre touche l'annule.
         if let Some(confirm) = self.confirm.take() {
             match (action, confirm) {
@@ -619,6 +675,10 @@ impl App {
                 self.switch_file(delta);
             }
             Action::Change(delta) => self.jump(delta, false),
+            // Sur une sélection, ces commandes valent pour chaque bloc qu'elle
+            // traverse : la sélection désigne, la touche décide.
+            Action::Take(side) if self.pick.is_some() => self.take_picked(side),
+            Action::Dismiss if self.pick.is_some() => self.dismiss_picked(),
             Action::Take(side) => {
                 let seg = self.sheet().map(|sheet| sheet.pos().seg);
                 if let Some(seg) = seg {
@@ -645,10 +705,12 @@ impl App {
             Action::Yank => self.yank(false),
             Action::Cut => self.yank(true),
             Action::Find => self.open_find(),
-            Action::Propose { note } => match note {
-                true => self.open_note(),
-                false => self.propose(None),
+            Action::Propose { note, all } => match note {
+                true => self.open_note(all),
+                false => self.propose(all, None),
             },
+            Action::Judge(delta) => self.judge(delta),
+            Action::AcceptAll => self.accept_all(),
             Action::Accept => self.accept(),
             Action::Refuse => self.refuse(),
             Action::Explain => {
@@ -687,7 +749,7 @@ impl App {
                 Asking::Find => self.close_find(true),
                 Asking::Note => {
                     let note = self.prompt.take();
-                    self.propose(note);
+                    self.propose(self.note_all, note);
                 }
             },
             Action::PromptCancel => match self.asking {
@@ -906,6 +968,56 @@ impl App {
         self.flash.set(said);
     }
 
+    /// `>` et `<` sur une sélection : prend ce côté dans chaque bloc qu'elle
+    /// traverse, en un seul pas à défaire.
+    fn take_picked(&mut self, side: Side) {
+        let Some(pick) = self.pick.take() else { return };
+        let mode = self.mode;
+        let Some(sheet) = self.sheet_mut() else { return };
+        let segs: Vec<usize> =
+            sheet.doc.segs_in(pick.rows(sheet.row)).into_iter().filter(|seg| sheet.doc.segs[*seg].kind != Kind::Equal).collect();
+        if segs.is_empty() {
+            self.flash.set("No change in the selection");
+            return;
+        }
+        sheet.record();
+        // Par la fin : un bloc réglé ne décale jamais ceux qui le précèdent.
+        for seg in segs.iter().rev() {
+            sheet.doc.take(*seg, side);
+        }
+        sheet.changed(0);
+        sheet.settle(mode);
+        sheet.keep_column();
+        let name = if side == Side::Left { "ours" } else { "theirs" };
+        let said = match segs.len() {
+            1 => format!("Took {name} · {}", Self::left_to_do(sheet)),
+            count => format!("Took {name} in {count} blocks · {}", Self::left_to_do(sheet)),
+        };
+        self.flash.set(said);
+    }
+
+    /// `Espace` sur une sélection : tient pour réglés, tels quels, les conflits
+    /// qu'elle traverse.
+    fn dismiss_picked(&mut self) {
+        let Some(pick) = self.pick.take() else { return };
+        let Some(sheet) = self.sheet_mut() else { return };
+        let segs: Vec<usize> = sheet.doc.segs_in(pick.rows(sheet.row)).into_iter().filter(|seg| sheet.doc.segs[*seg].pending()).collect();
+        if segs.is_empty() {
+            self.flash.set("No pending conflict in the selection");
+            return;
+        }
+        sheet.record();
+        for seg in segs.iter().rev() {
+            sheet.doc.dismiss(*seg);
+        }
+        sheet.changed(usize::MAX);
+        let said = match segs.len() {
+            1 => format!("Kept the result as it is · {}", Self::left_to_do(sheet)),
+            count => format!("Kept {count} results as they are · {}", Self::left_to_do(sheet)),
+        };
+        self.flash.set(said);
+    }
+
     fn dismiss(&mut self) {
         let Some(sheet) = self.sheet_mut() else { return };
         let seg = sheet.pos().seg;
@@ -923,9 +1035,15 @@ impl App {
     /// `m` / `M` : règle mot à mot le conflit sous le curseur, ou tous ceux du
     /// fichier qui s'y prêtent, en un seul pas à défaire.
     fn merge_simple(&mut self, all: bool) {
+        // Une sélection désigne les conflits à fusionner, à la place du curseur.
+        let pick = if all { None } else { self.pick.take() };
         let Some(sheet) = self.sheet_mut() else { return };
         let here = sheet.pos().seg;
-        let segs: Vec<usize> = if all { (0..sheet.doc.segs.len()).collect() } else { vec![here] };
+        let segs: Vec<usize> = match (all, pick) {
+            (true, _) => (0..sheet.doc.segs.len()).collect(),
+            (false, Some(pick)) => sheet.doc.segs_in(pick.rows(sheet.row)),
+            (false, None) => vec![here],
+        };
         sheet.record();
         let merged: Vec<usize> = segs.into_iter().filter(|&seg| sheet.doc.merge_simple(seg)).collect();
         if merged.is_empty() {
@@ -1188,16 +1306,18 @@ impl App {
         sheet.keep_column();
     }
 
-    /// `Alt+Maj+M` : une consigne de plus pour le modèle, avant de demander.
-    fn open_note(&mut self) {
+    /// `Alt+N` : une consigne de plus pour le modèle, avant de demander.
+    fn open_note(&mut self, all: bool) {
         self.leave_insert();
         self.asking = Asking::Note;
+        self.note_all = all;
         self.prompt = Some(String::new());
     }
 
-    /// `Alt+M` : demande au modèle une résolution du conflit sous le curseur. La
-    /// demande part dans un fil : la fusion reste utilisable pendant ce temps.
-    fn propose(&mut self, note: Option<String>) {
+    /// `Alt+M` : demande au modèle de régler le conflit sous le curseur, ceux de
+    /// la sélection, ou tous ceux du fichier. Tous partent dans une seule
+    /// conversation, et la demande dans un fil : on lit pendant ce temps.
+    fn propose(&mut self, all: bool, note: Option<String>) {
         if self.pending.is_some() {
             self.flash.set("The model is already working; Esc gives it up");
             return;
@@ -1206,94 +1326,141 @@ impl App {
         // Redemander après une proposition, c'est la refuser : on repart du
         // résultat d'avant, sinon la suivante s'ajouterait par-dessus.
         if self.review.is_some() {
-            self.refuse();
+            self.refuse_all();
         }
-        let Some(conflict) = self.conflict() else { return };
-        let seg = self.sheet().map_or(0, |sheet| sheet.pos().seg);
+        let Some(segs) = self.asked(all) else { return };
+        let Some(conflict) = self.conflict(&segs) else { return };
+        self.pick = None;
         match Ask::new(conflict, note) {
-            Ok(ask) => self.pending = Some(Pending { ask, file: self.current, seg }),
+            Ok(ask) => self.pending = Some(Pending { ask, file: self.current, segs }),
             Err(why) => self.flash.set(trim(&why)),
         }
     }
 
-    /// Le conflit sous le curseur, tel que le modèle le recevra.
-    fn conflict(&mut self) -> Option<Conflict> {
-        let (root, repo) = (self.repo.root.clone(), self.repo.name.clone());
-        let (operation, theirs, ours) = (self.incoming.operation.to_string(), self.incoming.name.clone(), self.ours.clone());
-        let path = self.file().map(|file| file.entry.path.clone());
+    /// Les blocs visés par une demande : tous les conflits du fichier qui
+    /// attendent, ceux que la sélection traverse, ou celui sous le curseur.
+    fn asked(&mut self, all: bool) -> Option<Vec<usize>> {
+        let pick = self.pick;
         let Some(sheet) = self.sheet() else {
             self.flash.set("No file open here");
             return None;
         };
-        let seg = sheet.pos().seg;
-        let segment: &Segment = sheet.doc.segs.get(seg)?;
-        if segment.kind != Kind::Conflict {
-            self.flash.set("No conflict under the cursor: Alt+M asks about a conflict");
-            return None;
-        }
-        // Le bloc dans ses trois versions, et le résultat autour de lui.
+        let waiting = |seg: &usize| sheet.doc.segs[*seg].kind == Kind::Conflict && sheet.doc.segs[*seg].pending();
+        let segs: Vec<usize> = match (all, pick) {
+            (true, _) => (0..sheet.doc.segs.len()).filter(waiting).collect(),
+            (false, Some(pick)) => sheet.doc.segs_in(pick.rows(sheet.row)).into_iter().filter(waiting).collect(),
+            // Sous le curseur, un conflit déjà réglé se redemande aussi.
+            (false, None) => {
+                let seg = sheet.pos().seg;
+                sheet.doc.segs.get(seg).filter(|segment| segment.kind == Kind::Conflict).map(|_| seg).into_iter().collect()
+            }
+        };
+        let said = match (segs.len(), all, pick.is_some()) {
+            (0, true, _) => "No conflict left to resolve in this file".to_string(),
+            (0, false, true) => "No pending conflict in the selection".to_string(),
+            (0, false, false) => "No conflict under the cursor: Alt+M asks about a conflict".to_string(),
+            (count, ..) if count > MAX_BLOCKS => format!("{count} conflicts is too many for one request: select {MAX_BLOCKS} at most"),
+            _ => return Some(segs),
+        };
+        self.flash.set(said);
+        None
+    }
+
+    /// Les blocs demandés, tels que le modèle les recevra.
+    fn conflict(&mut self, segs: &[usize]) -> Option<Conflict> {
+        let (root, repo) = (self.repo.root.clone(), self.repo.name.clone());
+        let (operation, theirs, ours) = (self.incoming.operation.to_string(), self.incoming.name.clone(), self.ours.clone());
+        let path = self.file().map(|file| file.entry.path.clone())?;
+        let sheet = self.sheet()?;
+        // Chaque bloc dans ses trois versions, et le résultat autour de lui.
         let lines: Vec<String> = sheet.doc.lines().map(str::to_string).collect();
-        let start = sheet.doc.line_number(Pos { seg, line: 0 });
-        let (before, after) = brief::around(&lines, start.min(lines.len()), start + segment.lines.len());
-        Some(Conflict {
-            root,
-            repo,
-            path: path?,
-            operation,
-            ours,
-            theirs,
-            line: start + 1,
-            base: segment.base.clone(),
-            our_lines: sheet.doc.ours[segment.left.clone()].to_vec(),
-            their_lines: sheet.doc.theirs[segment.right.clone()].to_vec(),
-            before,
-            after,
-        })
+        let blocks = segs
+            .iter()
+            .filter_map(|&seg| {
+                let segment: &Segment = sheet.doc.segs.get(seg)?;
+                let start = sheet.doc.line_number(Pos { seg, line: 0 });
+                let (before, after) = brief::around(&lines, start.min(lines.len()), start + segment.lines.len());
+                Some(Block {
+                    line: start + 1,
+                    base: segment.base.clone(),
+                    ours: sheet.doc.ours[segment.left.clone()].to_vec(),
+                    theirs: sheet.doc.theirs[segment.right.clone()].to_vec(),
+                    before,
+                    after,
+                })
+            })
+            .collect();
+        Some(Conflict { root, repo, path, operation, ours, theirs, blocks })
     }
 
     /// Fait comme si le modèle travaillait sur un bloc, pour les tests et les
     /// captures : l'attente se regarde sans fournisseur.
     #[cfg(test)]
     pub(crate) fn waiting_on(&mut self, seg: usize) {
-        self.pending = Some(Pending { ask: Ask::waiting(), file: self.current, seg });
+        self.pending = Some(Pending { ask: Ask::waiting(), file: self.current, segs: vec![seg] });
     }
 
-    /// La proposition arrive : elle entre dans le résultat, et attend son sort.
-    /// `file` et `seg` sont ceux d'alors : le curseur a pu bouger entre-temps.
-    pub(crate) fn open_review(&mut self, file: usize, seg: usize, proposal: Proposal) {
-        let fits = self.files.get(file).and_then(File::sheet).is_some_and(|sheet| seg < sheet.doc.segs.len());
+    /// Les propositions arrivent : elles entrent dans le résultat, et attendent
+    /// leur sort. `file` et `segs` sont ceux d'alors, dans l'ordre de la
+    /// demande : le curseur a pu bouger entre-temps.
+    pub(crate) fn open_review(&mut self, file: usize, segs: &[usize], proposals: Vec<Proposal>) {
+        let fits = self.files.get(file).and_then(File::sheet).is_some_and(|sheet| segs.iter().all(|seg| *seg < sheet.doc.segs.len()));
         if !fits {
             self.flash.set("The file changed while the model was working; ask again");
             return;
         }
+        // Chaque proposition retrouve son bloc ; l'examen suit l'ordre du fichier.
+        let mut items: Vec<Item> = proposals
+            .into_iter()
+            .filter_map(|proposal| segs.get(proposal.block).map(|&seg| Item { proposal, seg, idea: None, verdict: Verdict::Open }))
+            .collect();
+        items.sort_by_key(|item| item.seg);
+        if items.is_empty() {
+            self.flash.set("The model proposed nothing");
+            return;
+        }
+        let got = items.len();
         self.current = file;
+        self.pick = None;
         let sheet = self.files[file].sheet_mut().expect("le fichier est ouvert");
         let before = (sheet.doc.snapshot(), sheet.row, sheet.col);
-        self.review = Some(Review { proposal, idea: None, file, seg, before, explain: false });
-        self.show_idea();
+        // Un seul pas à défaire pour tout l'examen.
+        sheet.record();
+        self.review = Some(Review { items, at: 0, file, before, explain: false });
+        self.show();
+        if got < segs.len() {
+            self.flash.set(format!("{got} of {} conflicts got a proposal", segs.len()));
+        }
     }
 
-    /// Pose dans le résultat les lignes de l'idée retenue, à la place de ce qui
-    /// y était : on repart toujours du résultat d'avant la proposition.
-    fn show_idea(&mut self) {
+    /// Pose dans le résultat ce que l'examen en est : on repart du résultat
+    /// d'avant, et chaque proposition qui n'est pas refusée y remet ses lignes.
+    fn show(&mut self) {
         let mode = self.mode;
         let Some(review) = &self.review else { return };
-        let (seg, file) = (review.seg, review.file);
-        let lines = review.proposal.lines(review.idea).to_vec();
+        let file = review.file;
         let before = review.before.0.clone();
+        // Par la fin : un bloc réglé ne décale jamais ceux qui le précèdent.
+        let mut placed: Vec<(usize, Vec<String>)> = review
+            .items
+            .iter()
+            .filter(|item| item.verdict != Verdict::Refused)
+            .map(|item| (item.seg, item.proposal.lines(item.idea).to_vec()))
+            .collect();
+        placed.sort_by_key(|(seg, _)| std::cmp::Reverse(*seg));
+        let here = review.item().seg;
         let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) else { return };
-        sheet.record();
         sheet.doc.restore(before);
-        let number = sheet.doc.line_number(Pos { seg, line: 0 });
-        let row = sheet.doc.seg_row(seg);
-        sheet.doc.resolve(seg, lines);
-        (sheet.row, sheet.col) = (row, 0);
-        sheet.changed(number);
+        for (seg, lines) in placed {
+            sheet.doc.resolve(seg, lines);
+        }
+        (sheet.row, sheet.col) = (sheet.doc.seg_row(here), 0);
+        sheet.changed(0);
         sheet.settle(mode);
         sheet.keep_column();
     }
 
-    /// `Tab` : l'idée suivante, la proposition de tête comprise.
+    /// `Tab` : l'idée suivante de la proposition qu'on regarde, celle de tête comprise.
     fn other_idea(&mut self, delta: isize) {
         let Some(review) = &mut self.review else { return };
         let count = review.count() as isize;
@@ -1301,13 +1468,14 @@ impl App {
             self.flash.set("The model offered no other idea");
             return;
         }
-        let at = review.idea.map_or(0, |at| at as isize + 1);
+        let at = review.item().idea.map_or(0, |at| at as isize + 1);
         let next = (at + delta).rem_euclid(count);
-        review.idea = (next > 0).then(|| (next - 1) as usize);
+        let here = review.at;
+        review.items[here].idea = (next > 0).then(|| (next - 1) as usize);
         review.explain = false;
-        self.show_idea();
+        self.show();
         let said = match &self.review {
-            Some(review) => match review.proposal.ideas.get(review.idea.unwrap_or(usize::MAX)) {
+            Some(review) => match review.item().proposal.ideas.get(review.item().idea.unwrap_or(usize::MAX)) {
                 Some(idea) => format!("{} · {}/{}", idea.label, review.rank(), review.count()),
                 None => format!("The model's own proposal · 1/{}", review.count()),
             },
@@ -1316,34 +1484,113 @@ impl App {
         self.flash.set(said);
     }
 
-    /// `Entrée` : la proposition reste, comme une modification de plus — `u` la défait.
-    fn accept(&mut self) {
-        let Some(review) = self.review.take() else { return };
-        let left = self.files.get(review.file).and_then(File::sheet).map(Self::left_to_do);
-        let said = match left {
-            Some(left) => format!("Proposal kept · {left}"),
-            None => "Proposal kept".to_string(),
-        };
-        self.flash.set(said);
+    /// `n` / `N` pendant l'examen : une autre proposition encore à juger.
+    fn judge(&mut self, delta: isize) {
+        let Some(review) = &mut self.review else { return };
+        match review.next_open(delta) {
+            Some(at) if at != review.at => {
+                review.at = at;
+                review.explain = false;
+                self.show();
+            }
+            _ => self.flash.set("No other proposal to judge"),
+        }
     }
 
-    /// `Échap` : renonce à la demande en cours, ou remet le résultat d'avant la
-    /// proposition.
+    /// `Entrée` : la proposition qu'on regarde reste, comme une modification de
+    /// plus — `u` défait l'examen entier.
+    fn accept(&mut self) {
+        self.decide(Verdict::Kept);
+    }
+
+    /// `Alt+Entrée` : toutes celles qui attendent restent.
+    fn accept_all(&mut self) {
+        let Some(review) = &mut self.review else { return };
+        for item in review.items.iter_mut().filter(|item| item.verdict == Verdict::Open) {
+            item.verdict = Verdict::Kept;
+        }
+        self.close_review();
+    }
+
+    /// `Échap` : renonce à la demande en cours, ou rend au bloc qu'on regarde
+    /// le résultat d'avant sa proposition.
     fn refuse(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.flash.set(format!("Gave up asking {}", pending.ask.model));
             return;
         }
+        self.decide(Verdict::Refused);
+    }
+
+    /// Refuse tout ce qui attend encore : une nouvelle demande repart de là.
+    fn refuse_all(&mut self) {
+        let Some(review) = &mut self.review else { return };
+        for item in review.items.iter_mut().filter(|item| item.verdict == Verdict::Open) {
+            item.verdict = Verdict::Refused;
+        }
+        self.leave_proposals();
+        self.close_review();
+    }
+
+    /// Avant de retirer des propositions du résultat, garde un pas : `u` les
+    /// ramène si l'on change d'avis.
+    fn leave_proposals(&mut self) {
+        let Some(file) = self.review.as_ref().map(|review| review.file) else { return };
+        if let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) {
+            sheet.record();
+        }
+        self.show();
+    }
+
+    /// Tranche la proposition qu'on regarde, puis passe à la suivante ; à la
+    /// dernière, l'examen se referme.
+    fn decide(&mut self, verdict: Verdict) {
+        let Some(review) = &mut self.review else { return };
+        let here = review.at;
+        review.items[here].verdict = verdict;
+        review.explain = false;
+        let next = review.next_open(1);
+        if verdict == Verdict::Refused {
+            self.leave_proposals();
+        }
+        match next {
+            Some(at) => {
+                if let Some(review) = &mut self.review {
+                    review.at = at;
+                }
+                self.show();
+                self.flash.set(match verdict {
+                    Verdict::Refused => "Proposal refused · here is the next one",
+                    _ => "Proposal kept · here is the next one",
+                });
+            }
+            None => self.close_review(),
+        }
+    }
+
+    /// L'examen est fini : dit ce qu'il en reste.
+    fn close_review(&mut self) {
         let Some(review) = self.review.take() else { return };
+        let kept = review.items.iter().filter(|item| item.verdict == Verdict::Kept).count();
+        let refused = review.items.len() - kept;
+        let mut said = match (review.items.len(), kept, refused) {
+            (1, 1, _) => "Proposal kept".to_string(),
+            (1, ..) => "Proposal refused".to_string(),
+            (_, kept, 0) => format!("{kept} proposals kept"),
+            (_, 0, refused) => format!("{refused} proposals refused"),
+            (_, kept, refused) => format!("{kept} kept, {refused} refused"),
+        };
+        // Le curseur d'avant revient quand rien n'est resté.
         let mode = self.mode;
-        let (snapshot, row, col) = review.before;
-        let Some(sheet) = self.files.get_mut(review.file).and_then(File::sheet_mut) else { return };
-        sheet.record();
-        sheet.doc.restore(snapshot);
-        (sheet.row, sheet.col) = (row, col);
-        sheet.changed(0);
-        sheet.settle(mode);
-        self.flash.set("Proposal refused");
+        if let Some(sheet) = self.files.get_mut(review.file).and_then(File::sheet_mut) {
+            if kept == 0 {
+                (sheet.row, sheet.col) = (review.before.1, review.before.2);
+                sheet.settle(mode);
+            } else {
+                said = format!("{said} · {}", Self::left_to_do(sheet));
+            }
+        }
+        self.flash.set(said);
     }
 
     fn open_find(&mut self) {

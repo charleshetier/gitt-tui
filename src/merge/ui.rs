@@ -28,15 +28,15 @@ const SIMPLE_LINE: Color = Color::Indexed(100);
 const SIMPLE_LINE_SYNTAX: Color = Color::Rgb(104, 80, 0);
 const SIMPLE_WORD: Color = Color::Indexed(142);
 const SIMPLE_WORD_SYNTAX: Color = Color::Rgb(142, 110, 0);
-/// Troisième teinte d'un conflit, celle des mots qui diffèrent : la palette de
-/// la suite en donne deux, le bloc et la ligne, il manquait celle-ci. C'est le
-/// haut de la rampe rouge, comme le vert en face est le haut de la sienne : le
-/// rouge est la plus sombre des primaires, et trois rouges purs plus sombres
-/// que celui-ci ne se distinguent plus les uns des autres. Un rouge clair
-/// tiré vers le rose se verrait aussi bien, mais le texte coloré par la
-/// syntaxe cesserait de s'y lire.
-const WORD_DEL: Color = Color::Indexed(196);
-const WORD_DEL_SYNTAX: Color = Color::Rgb(240, 0, 10);
+/// Teinte des mots qui diffèrent dans un conflit. Le rouge est la plus sombre
+/// des primaires : les trois rouges purs d'une palette de 256 couleurs tiennent
+/// dans un mouchoir, et un fond rouge soutenu mange le texte qu'il porte. Le
+/// bloc et la ligne gardent donc tous deux le plus sombre, où le code se lit, et
+/// c'est ce seul marqueur qui porte le contraste. Un rouge clair tiré vers le
+/// rose se verrait aussi bien, mais le texte coloré par la syntaxe cesserait de
+/// s'y lire.
+const WORD_DEL: Color = Color::Indexed(160);
+const WORD_DEL_SYNTAX: Color = Color::Rgb(200, 0, 10);
 const WORD_ADD: Color = Color::Indexed(34);
 const WORD_ADD_SYNTAX: Color = Color::Rgb(0, 124, 0);
 /// Fond d'un passage du résultat retouché à la main. Sous la coloration
@@ -241,7 +241,7 @@ impl Palette {
         let dropped = Ladder { block: IGNORED_BG, line: IGNORED_LINE, word: IGNORED_WORD };
         match syntax {
             true => Palette {
-                pending: Ladder { block: tones.del, line: tones.del_mark, word: WORD_DEL_SYNTAX },
+                pending: Ladder { block: tones.del, line: tones.del, word: WORD_DEL_SYNTAX },
                 simple: Ladder { block: SIMPLE_SYNTAX_BG, line: SIMPLE_LINE_SYNTAX, word: SIMPLE_WORD_SYNTAX },
                 taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD_SYNTAX },
                 dropped,
@@ -249,7 +249,7 @@ impl Palette {
                 proposed: Ladder { block: PROPOSED_SYNTAX_BG, line: PROPOSED_LINE_SYNTAX, word: PROPOSED_WORD_SYNTAX },
             },
             false => Palette {
-                pending: Ladder { block: tones.del, line: tones.del_mark, word: WORD_DEL },
+                pending: Ladder { block: tones.del, line: tones.del, word: WORD_DEL },
                 simple: Ladder { block: SIMPLE_BG, line: SIMPLE_LINE, word: SIMPLE_WORD },
                 taken: Ladder { block: tones.add, line: tones.add_mark, word: WORD_ADD },
                 dropped,

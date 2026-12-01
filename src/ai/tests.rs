@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::ai::brief::Conflict;
@@ -20,6 +20,9 @@ fn model(wire: Wire) -> Model {
         url: "http://127.0.0.1:1222/v1/chat/completions".to_string(),
         key: Secret::Text("sk-pour-le-test".to_string()),
         wire,
+        options: Map::new(),
+        headers: Vec::new(),
+        output: None,
     }
 }
 
@@ -325,4 +328,107 @@ fn a_said_without_a_call() {
 #[test]
 fn instructions_that_cannot_be_read() {
     assert!(!brief::system().contains("could not be read"), "sans configuration, rien n'est ajouté");
+}
+
+/// Ce que la configuration déclare pour un modèle part dans la requête, et a le
+/// dernier mot sur nos valeurs par défaut — sans jamais toucher à ce qui porte
+/// la conversation.
+#[test]
+fn the_options_of_a_model_reach_the_request() {
+    let mut model = model(Wire::OpenAi);
+    model.options = json!({
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "chat_template_kwargs": { "enable_thinking": true },
+        "messages": "on n'y touche pas",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let body = client::openai_body(&model, "mission", &[Turn::Ask("le conflit".to_string())], &offers());
+    assert_eq!(body["temperature"], 0.6, "la configuration passe devant notre défaut");
+    assert_eq!(body["top_k"], 20);
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true, "un vLLM qui ne réfléchit pas par défaut");
+    assert_eq!(body["messages"][1]["content"], "le conflit", "la conversation reste la nôtre");
+    assert_eq!(body["tool_choice"], "auto");
+    // Chez Anthropic, la limite de sortie devient max_tokens.
+    model.wire = Wire::Anthropic;
+    model.output = Some(32768);
+    let body = client::anthropic_body(&model, "mission", &[], &[]);
+    assert_eq!(body["max_tokens"], 32768);
+    assert_eq!(body["system"], "mission");
+}
+
+/// Un fournisseur d'entreprise peut exiger des en-têtes en plus de la clé ; ils
+/// se lisent comme le reste, `{env:…}` compris.
+#[test]
+fn the_headers_of_a_provider() {
+    let config = crate::kit::config::Config::of(&[(
+        "providers.json",
+        r#"{ "provider": { "portail": { "options": {
+            "baseURL": "https://portail.example/v1",
+            "apiKey": "{env:PATH}",
+            "headers": { "x-tenant": "geneve", "x-key": "{env:GITT_PAS_DE_VARIABLE}" }
+        } } } }"#,
+    )]);
+    let portail = config.providers.get("portail").expect("le fournisseur");
+    assert_eq!(portail.headers, [("x-tenant".to_string(), "geneve".to_string())]);
+    assert_eq!(config.notes, ["providers.json: provider.portail.options.headers.x-key: $GITT_PAS_DE_VARIABLE is not set"]);
+    let model = Model::of(portail, "inconnu").expect("un modèle");
+    assert_eq!(model.headers, portail.headers);
+    assert!(model.options.is_empty(), "un modèle que la configuration ne décrit pas n'ajoute rien");
+}
+
+/// La configuration d'opencode telle qu'on l'écrit vraiment : des commentaires,
+/// des virgules de fin, et des champs que gitt n'utilise pas.
+#[test]
+fn a_real_opencode_configuration() {
+    let config = crate::kit::config::Config::of(&[(
+        "providers.json",
+        r##"{
+          "provider": {
+            "ocsinQwen3.6Dev": {
+              "npm": "@ai-sdk/openai-compatible",
+              "name": "OCSIN (dev)",
+              "options": {
+                "baseURL": "https://qwen.example.ch/v1",
+                "apiKey": "{env:OCSIN_LLM_API_KEY}",
+              },
+              "models": {
+                "qwen36-35b-a3b-fp8": {
+                  "id": "qwen36-35b-a3b-fp8",
+                  "name": "Qwen3.6-35b-a3b-fp8",
+                  "reasoning": true,
+                  "tool_call": true,
+                  "interleaved": { "field": "reasoning" }, // lu depuis `reasoning` seulement
+                  "options": {
+                    "temperature": 0.6,
+                    "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true },
+                  },
+                  "variants": { "fast": { "temperature": 0.7 } },
+                  "limit": { "context": 130000, "output": 32768 },
+                },
+              },
+            },
+          },
+          "model": "ocsinQwen3.6Dev/qwen36-35b-a3b-fp8",
+        }"##,
+    )]);
+    assert_eq!(config.notes, [] as [String; 0], "rien à signaler : le fichier se lit tel quel");
+    let (id, name) = config.providers.default.clone().expect("un modèle par défaut");
+    assert_eq!((id.as_str(), name.as_str()), ("ocsinQwen3.6Dev", "qwen36-35b-a3b-fp8"));
+    let provider = config.providers.get(&id).expect("le fournisseur");
+    assert_eq!(provider.api_key, Some(Secret::Env("OCSIN_LLM_API_KEY".to_string())));
+    let model = Model::of(provider, &name).expect("un modèle");
+    // Un `npm` compatible OpenAI : le dialecte et l'adresse en découlent.
+    assert_eq!((model.wire, model.url.as_str()), (Wire::OpenAi, "https://qwen.example.ch/v1/chat/completions"));
+    assert_eq!(model.label(), "ocsinQwen3.6Dev/qwen36-35b-a3b-fp8");
+    assert_eq!(model.output, Some(32768));
+    // Le mode de réflexion de ce serveur ne s'obtient que par les options.
+    let body = client::openai_body(&model, "mission", &[], &offers());
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(body["chat_template_kwargs"]["preserve_thinking"], true);
+    assert_eq!(body["temperature"], 0.6);
+    assert_eq!(body["model"], "qwen36-35b-a3b-fp8");
 }

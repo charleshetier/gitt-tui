@@ -10,7 +10,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::kit::config::{Provider, Secret, config};
 
@@ -35,6 +35,14 @@ pub struct Model {
     pub url: String,
     pub key: Secret,
     pub wire: Wire,
+    /// Ce que la configuration ajoute à la requête : `temperature`, `top_p`, et
+    /// ce que le serveur attend en propre — le `chat_template_kwargs` d'un vLLM,
+    /// par exemple, dont dépend le mode de réflexion.
+    pub options: Map<String, Value>,
+    /// En-têtes exigés en plus de la clé, par un portail d'entreprise.
+    pub headers: Vec<(String, String)>,
+    /// Jetons accordés à la réponse.
+    pub output: Option<u64>,
 }
 
 impl Model {
@@ -63,12 +71,16 @@ impl Model {
             Wire::OpenAi => "/chat/completions",
             Wire::Anthropic => "/messages",
         };
+        let declared = provider.model(name);
         Ok(Model {
             provider: provider.id.clone(),
             name: name.to_string(),
             url: format!("{base}{path}"),
             key: provider.key(),
             wire,
+            options: declared.map(|model| model.options.clone()).unwrap_or_default(),
+            headers: provider.headers.clone(),
+            output: declared.and_then(|model| model.output),
         })
     }
 
@@ -119,7 +131,7 @@ pub fn send(model: &Model, system: &str, turns: &[Turn], offers: &[Offer]) -> Re
         Wire::OpenAi => openai_body(model, system, turns, offers),
         Wire::Anthropic => anthropic_body(model, system, turns, offers),
     };
-    let answer = post(&model.url, &key, model.wire, &body)?;
+    let answer = post(&model.url, &key, model.wire, &model.headers, &body)?;
     let value: Value = serde_json::from_str(&answer).map_err(|_| short("the answer is not JSON", &answer))?;
     // Une erreur du fournisseur arrive en JSON : on montre ce qu'il en dit.
     if let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
@@ -143,7 +155,7 @@ fn short(what: &str, text: &str) -> String {
 
 /// L'appel lui-même. Les options passent par l'entrée de `curl` : la clé n'est
 /// donc jamais dans la ligne de commande, où tout le système la lirait.
-fn post(url: &str, key: &str, wire: Wire, body: &Value) -> Result<String, String> {
+fn post(url: &str, key: &str, wire: Wire, headers: &[(String, String)], body: &Value) -> Result<String, String> {
     let mut options = String::new();
     let mut option = |name: &str, value: &str| {
         let value = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -151,6 +163,9 @@ fn post(url: &str, key: &str, wire: Wire, body: &Value) -> Result<String, String
     };
     option("url", url);
     option("header", "content-type: application/json");
+    for (name, value) in headers {
+        option("header", &format!("{name}: {value}"));
+    }
     match wire {
         Wire::OpenAi => option("header", &format!("authorization: Bearer {key}")),
         Wire::Anthropic => {
@@ -198,6 +213,19 @@ pub(super) fn escape(text: &str) -> String {
     out
 }
 
+/// Ajoute à la requête ce que la configuration déclare, et qui a le dernier mot
+/// sur ce qu'on met par défaut. Ce qui porte la conversation, en revanche, ne se
+/// remplace pas : sans messages ni outils, il n'y a rien à demander.
+pub(super) fn with_options(mut body: Value, model: &Model) -> Value {
+    let kept = ["model", "messages", "tools", "system"];
+    for (key, value) in &model.options {
+        if !kept.contains(&key.as_str()) {
+            body[key] = value.clone();
+        }
+    }
+    body
+}
+
 pub(super) fn openai_body(model: &Model, system: &str, turns: &[Turn], offers: &[Offer]) -> Value {
     let mut messages = vec![json!({ "role": "system", "content": system })];
     for turn in turns {
@@ -219,7 +247,7 @@ pub(super) fn openai_body(model: &Model, system: &str, turns: &[Turn], offers: &
         .iter()
         .map(|offer| json!({ "type": "function", "function": { "name": offer.name, "description": offer.about, "parameters": offer.params } }))
         .collect();
-    json!({ "model": model.name, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0 })
+    with_options(json!({ "model": model.name, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0 }), model)
 }
 
 pub(super) fn openai_said(value: &Value) -> Option<Said> {
@@ -277,7 +305,8 @@ pub(super) fn anthropic_body(model: &Model, system: &str, turns: &[Turn], offers
         .iter()
         .map(|offer| json!({ "name": offer.name, "description": offer.about, "input_schema": offer.params }))
         .collect();
-    json!({ "model": model.name, "max_tokens": 8192, "system": system, "messages": messages, "tools": tools, "temperature": 0 })
+    let room = model.output.unwrap_or(8192);
+    with_options(json!({ "model": model.name, "max_tokens": room, "system": system, "messages": messages, "tools": tools, "temperature": 0 }), model)
 }
 
 pub(super) fn anthropic_said(value: &Value) -> Option<Said> {

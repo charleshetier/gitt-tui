@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::kit::Tool;
 
@@ -71,7 +71,7 @@ impl Config {
         let mut file = |name: &str, read: &mut dyn FnMut(&mut Config, &Value) -> Vec<String>| {
             let path = dir.join(name);
             let Some(text) = std::fs::read_to_string(&path).ok() else { return };
-            match serde_json::from_str::<Value>(&without_comments(&text)) {
+            match serde_json::from_str::<Value>(&as_json(&text)) {
                 Ok(value) => {
                     let notes = read(&mut config, &value);
                     config.notes.extend(notes.into_iter().map(|note| format!("{name}: {note}")));
@@ -192,7 +192,9 @@ impl Config {
                         .iter()
                         .map(|(id, model)| {
                             let name = model.get("name").and_then(Value::as_str).unwrap_or(id);
-                            Model { id: id.clone(), name: name.to_string() }
+                            let options = model.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
+                            let output = model.pointer("/limit/output").and_then(Value::as_u64);
+                            Model { id: id.clone(), name: name.to_string(), options, output }
                         })
                         .collect()
                 })
@@ -212,6 +214,7 @@ impl Config {
                 npm: text("npm"),
                 base_url,
                 api_key: option("apiKey").as_deref().map(Secret::parse),
+                headers: headers(options, &mut notes, id),
                 models,
             });
         }
@@ -232,6 +235,8 @@ pub struct Provider {
     /// [`Secret::read`], et la configuration ne garde jamais la clé elle-même
     /// quand elle vit ailleurs que dans le fichier.
     pub api_key: Option<Secret>,
+    /// `options.headers` : ce qu'un portail d'entreprise exige en plus de la clé.
+    pub headers: Vec<(String, String)>,
     pub models: Vec<Model>,
 }
 
@@ -239,7 +244,20 @@ impl Provider {
     /// Un fournisseur dont on ne sait que le nom : celui que `model` désigne
     /// sans qu'aucun bloc `provider` le décrive.
     pub fn named(id: &str) -> Provider {
-        Provider { id: id.to_string(), name: id.to_string(), npm: None, base_url: None, api_key: None, models: Vec::new() }
+        Provider {
+            id: id.to_string(),
+            name: id.to_string(),
+            npm: None,
+            base_url: None,
+            api_key: None,
+            headers: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+
+    /// Ce que la configuration dit d'un de ses modèles.
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        self.models.iter().find(|model| model.id == id)
     }
 
     /// La clé à présenter : celle du fichier, et sinon la variable
@@ -254,6 +272,51 @@ fn variable(id: &str) -> String {
     let name: String =
         id.chars().map(|letter| if letter.is_ascii_alphanumeric() { letter.to_ascii_uppercase() } else { '_' }).collect();
     format!("{name}_API_KEY")
+}
+
+#[cfg(test)]
+impl Config {
+    /// Une configuration lue depuis des fichiers écrits pour l'occasion. Les
+    /// tests des autres modules passent par là.
+    pub(crate) fn of(files: &[(&str, &str)]) -> Config {
+        let name: String = files.iter().map(|(file, _)| *file).collect::<String>().chars().filter(char::is_ascii_alphanumeric).collect();
+        let dir = std::env::temp_dir().join(format!("gitt-config-{name}-{:?}", std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let config = Config::read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        config
+    }
+}
+
+/// Les en-têtes d'un fournisseur, leurs `{env:…}` développés. Ce qui ne se lit
+/// pas est signalé et laissé de côté : un en-tête manquant ne doit pas empêcher
+/// le reste de la configuration de servir.
+fn headers(options: Option<&Value>, notes: &mut Vec<String>, id: &str) -> Vec<(String, String)> {
+    let Some(headers) = options.and_then(|options| options.get("headers")) else { return Vec::new() };
+    let Some(headers) = headers.as_object() else {
+        notes.push(format!("provider.{id}.options.headers: expected an object"));
+        return Vec::new();
+    };
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let Some(value) = value.as_str() else {
+                notes.push(format!("provider.{id}.options.headers.{name}: expected a text"));
+                return None;
+            };
+            match expand(value) {
+                Ok(value) => Some((name.clone(), value)),
+                Err(why) => {
+                    notes.push(format!("provider.{id}.options.headers.{name}: {why}"));
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Où se trouve une clé d'API. Les clés n'ont pas à être écrites dans la
@@ -356,6 +419,12 @@ fn expand(text: &str) -> Result<String, String> {
 pub struct Model {
     pub id: String,
     pub name: String,
+    /// `models.<id>.options` d'opencode : ce qui s'ajoute à la requête —
+    /// `temperature`, `top_p`, et tout ce que le serveur accepte, par exemple
+    /// le `chat_template_kwargs` d'un vLLM.
+    pub options: Map<String, Value>,
+    /// `models.<id>.limit.output` : jetons accordés à la réponse.
+    pub output: Option<u64>,
 }
 
 /// Les fournisseurs déclarés, et celui qui sert par défaut.
@@ -526,6 +595,44 @@ fn parse_color(text: &str) -> Option<u32> {
 
 /// Ôte les commentaires `//` et `/* */` hors des chaînes, en gardant la place
 /// de chaque caractère : les erreurs de JSON gardent leur ligne et leur colonne.
+/// Le fichier tel que JSON l'accepte : les commentaires et les virgules de fin
+/// en moins. C'est ce que les configurations d'opencode contiennent, et les
+/// positions sont gardées pour que les erreurs désignent le bon endroit.
+fn as_json(text: &str) -> String {
+    without_trailing_commas(&without_comments(text))
+}
+
+/// Remplace par une espace les virgules que rien ne suit qu'une accolade ou un
+/// crochet fermant. Les commentaires sont déjà devenus des espaces.
+fn without_trailing_commas(text: &str) -> String {
+    let mut out: Vec<char> = text.chars().collect();
+    let (mut string, mut escaped) = (false, false);
+    // La dernière virgule vue, tant que rien ne l'a suivie que des blancs.
+    let mut pending: Option<usize> = None;
+    for at in 0..out.len() {
+        let c = out[at];
+        if string {
+            escaped = c == '\\' && !escaped;
+            string = c != '"' || escaped;
+            continue;
+        }
+        match c {
+            ',' => pending = Some(at),
+            '}' | ']' => {
+                if let Some(comma) = pending.take() {
+                    out[comma] = ' ';
+                }
+            }
+            c if c.is_whitespace() => {}
+            c => {
+                string = c == '"';
+                pending = None;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -602,7 +709,7 @@ mod tests {
     #[test]
     fn comments_leave_the_json_in_place() {
         let text = "{\n  // le raccourci\n  \"wrap\": \"w\", /* et */ \"help\": \"a // b\"\n}";
-        let clean = without_comments(text);
+        let clean = as_json(text);
         assert_eq!(clean.lines().count(), text.lines().count());
         assert!(clean.lines().zip(text.lines()).all(|(a, b)| a.chars().count() == b.chars().count()));
         let value: Value = serde_json::from_str(&clean).unwrap();
@@ -621,6 +728,21 @@ mod tests {
         let config = Config::read(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         config
+    }
+
+    /// Ce que les configurations d'opencode contiennent vraiment : des
+    /// commentaires, et des virgules que rien ne suit.
+    #[test]
+    fn trailing_commas_are_allowed() {
+        let text = "{ \"a\": [1, 2,], \"b\": { \"c\": 3, }, }";
+        assert_eq!(as_json(text), "{ \"a\": [1, 2 ], \"b\": { \"c\": 3  }  }");
+        assert!(serde_json::from_str::<Value>(&as_json(text)).is_ok());
+        // Une virgule entre deux valeurs reste, et une virgule dans un texte aussi.
+        let text = "{ \"a\": [1, 2], \"b\": \"x,}\" }";
+        assert_eq!(as_json(text), text);
+        // Virgule, commentaire, puis l'accolade : la virgule tombe quand même.
+        let text = "{ \"a\": 1, // fini\n}";
+        assert!(serde_json::from_str::<Value>(&as_json(text)).is_ok(), "{}", as_json(text));
     }
 
     #[test]

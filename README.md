@@ -190,7 +190,37 @@ Read, and nothing uses it yet: the file is there so a tool of the suite can find
 
 A variable that is unset, or set to nothing, is reported as missing rather than taken for an empty key, and the key is never printed: a trace shows where it comes from, never what it is. `options.baseURL` accepts `{env:…}` too, resolved when the file is read; if the variable is missing the address is kept as written and the line is reported at startup.
 
-The `provider` entries and the default `model` are read; `model` names the one `gitmerge` asks with (see [Asking a model](#asking-a-model)). The two providers the suite knows need no address: `anthropic` and `openai` have theirs, and speak their own dialect; anything else speaks the dialect of OpenAI and gives its `options.baseURL`.
+The file is read as opencode writes it: comments and trailing commas are allowed, and the fields gitt does not use are stepped over rather than refused — the same file can serve both.
+
+`model` names the one `gitmerge` asks with (see [Asking a model](#asking-a-model)). The two providers the suite knows need no address: `anthropic` and `openai` have theirs, and speak their own dialect; anything else speaks the dialect of OpenAI and gives its `options.baseURL`. Whatever answers must be able to call tools: that is how a proposal comes back.
+
+| read | what it does |
+| --- | --- |
+| `model` | `provider/model`, the one asked |
+| `provider.<id>.options.baseURL` | where to call; `{env:…}` resolved when the file is read |
+| `provider.<id>.options.apiKey` | where the key is (see above); never read until a call is made |
+| `provider.<id>.options.headers` | headers a company portal wants besides the key; `{env:…}` too |
+| `provider.<id>.npm` | only to tell the dialect of Anthropic from the other |
+| `models.<id>.options` | sent with every request, and it wins over gitt's own defaults |
+| `models.<id>.limit.output` | tokens granted to the answer |
+| `instructions` | files appended to what the model is told |
+
+`models.<id>.options` is what makes a server behave: a vLLM that starts in non-thinking mode only reasons if `chat_template_kwargs.enable_thinking` is sent, and `temperature` there replaces the 0 gitt would otherwise ask for.
+
+```jsonc
+"models": {
+  "qwen36-35b-a3b-fp8": {
+    "name": "Qwen3.6-35b-a3b-fp8",
+    "options": {
+      "temperature": 0.6,
+      "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true },
+    },
+    "limit": { "output": 32768 },
+  },
+},
+```
+
+Ignored, with no complaint: `variants` (gitt asks once, the same way), `reasoning`, `tool_call` and `interleaved` (it reads the answer and the tool calls, never the reasoning field), `limit.context`, and `models.<id>.id`, whose key already says it.
 
 `instructions` adds files whose content is appended to what the model is told — the habits of the house, or the language you want the reasons in:
 

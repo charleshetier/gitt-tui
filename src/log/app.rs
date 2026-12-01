@@ -72,6 +72,13 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// Sélection d'une ligne entière, au clavier. La colonne de fin est prise
+    /// au-delà de toute ligne : `columns` y ajoute un, d'où le cran gardé.
+    pub fn whole(side: Side, row: usize) -> Selection {
+        Selection { side, anchor: (row, 0), head: (row, usize::MAX - 1) }
+    }
+
+
     /// Caractères sélectionnés sur une ligne de la vue : du premier, inclus, au
     /// dernier, exclu ; `usize::MAX` quand la sélection continue à la ligne suivante.
     pub fn columns(&self, side: Side, row: usize) -> Option<(usize, usize)> {
@@ -448,6 +455,10 @@ pub enum Action {
     ClickFile(usize),
     ClickBranch(usize),
     /// Copie ce qui est sous le curseur : le chemin d'un fichier, sinon le hash du commit.
+    /// `V` dans un diff : prendre des lignes, pour les copier.
+    PickLines,
+    /// `Ctrl+V` dans une saisie : y coller le presse-papiers.
+    PromptPaste,
     CopySelected,
     /// Copie le hash du commit affiché, quel que soit le niveau.
     CopyHash,
@@ -1246,6 +1257,51 @@ impl App {
         self.pane.as_mut().and_then(|pane| pane.full.as_mut().or(pane.diff.as_mut()))
     }
 
+    /// Une sélection de lignes est en cours dans le diff au premier plan.
+    fn picking(&self) -> bool {
+        let Some(pane) = self.pane.as_ref() else { return false };
+        pane.full.as_ref().or(pane.diff.as_ref()).is_some_and(|view| view.select.is_some())
+    }
+
+    /// `V` : prend la première ligne affichée, ou abandonne la sélection.
+    fn pick_lines(&mut self) {
+        let Some(view) = self.code_view() else {
+            self.flash.set("Nothing to select here: V picks lines in a diff");
+            return;
+        };
+        if view.select.is_some() {
+            view.select = None;
+            self.flash.set("Selection dropped");
+            return;
+        }
+        // En deux colonnes, c'est la version d'arrivée qu'on copie d'ordinaire.
+        let side = match view.sides.is_some() {
+            true => Side::Right,
+            false => Side::Left,
+        };
+        // La première ligne de code à partir du haut de la vue : un en-tête de
+        // bloc ou une ligne vide ne se copient pas.
+        let last = view.len().saturating_sub(1);
+        let Some(row) = (view.top..=last).find(|row| view.code(*row, side).is_some()) else {
+            self.flash.set("No code to select here");
+            return;
+        };
+        view.select = Some(Selection::whole(side, row));
+        self.flash.set("Selecting from the first line shown · j k extend · y copies · Esc drops it");
+    }
+
+    /// Étend la sélection, et garde son bout visible.
+    fn extend_pick(&mut self, delta: isize) {
+        let height = self.pane_height.max(2);
+        let Some(view) = self.code_view() else { return };
+        let last = view.len().saturating_sub(1);
+        let Some(select) = &mut view.select else { return };
+        let row = select.head.0.saturating_add_signed(delta).min(last);
+        select.head = (row, usize::MAX - 1);
+        // La vue suit le bout de la sélection, sans jamais le perdre de vue.
+        view.top = view.top.min(row).max(row.saturating_sub(height.saturating_sub(1)));
+    }
+
     /// Texte sélectionné à la souris dans le diff au premier plan.
     pub fn selected_text(&self) -> Option<String> {
         let pane = self.pane.as_ref()?;
@@ -1736,6 +1792,16 @@ impl App {
             return self.apply_in_picker(action);
         }
         if self.prompt.is_some() {
+            // Coller dans une saisie, c'est taper son contenu d'un coup. Une
+            // recherche tient sur une ligne : seule la première est reprise.
+            if matches!(action, Action::PromptPaste) {
+                let pasted = self.clipboard.paste().map(|(text, _)| text);
+                let Some(line) = pasted.as_deref().and_then(|text| text.lines().next()) else { return };
+                for letter in line.to_string().chars() {
+                    self.apply(Action::PromptKey(letter));
+                }
+                return;
+            }
             return self.apply_in_prompt(action);
         }
         if self.copy_from_header(&action) {
@@ -1791,6 +1857,17 @@ impl App {
         }
         match action {
             Action::Quit => self.should_quit = true,
+            Action::PickLines => self.pick_lines(),
+            // Une sélection de lignes tient le pas sur la lecture : les touches
+            // de déplacement l'étendent, et on en sort avant de remonter.
+            Action::Move(delta) if self.picking() => self.extend_pick(delta),
+            Action::Page(direction) if self.picking() => self.extend_pick(direction * self.pane_height.max(2) as isize),
+            Action::Back { .. } if self.picking() => {
+                if let Some(view) = self.code_view() {
+                    view.select = None;
+                }
+                self.flash.set("Selection dropped");
+            }
             // Une recherche dans le code est un niveau de plus : on en sort d'abord.
             Action::Back { .. } if self.clear_find() => {}
             Action::Back { quit } => match self.depth() {
@@ -1842,10 +1919,22 @@ impl App {
             }
             Action::ClickFile(index) => self.open_file(index),
             // Déjà traitées plus haut, quelle que soit la vue, ou propres à la hiérarchie.
-            Action::ClickBranch(_) | Action::ToggleHelp | Action::CopyFolder | Action::CopyRemote | Action::RootHere => {}
+            // Hors d'une saisie, coller n'a nulle part où aller : tout est en lecture.
+            Action::ClickBranch(_) | Action::ToggleHelp | Action::CopyFolder | Action::CopyRemote | Action::RootHere | Action::PromptPaste => {}
             Action::CopySelected => {
-                if let Some(text) = self.copy_target() {
-                    self.copy(text);
+                // Ce qui est sélectionné passe avant le chemin ou le hash.
+                match self.selected_text() {
+                    Some(text) => {
+                        self.copy(text);
+                        if let Some(view) = self.code_view() {
+                            view.select = None;
+                        }
+                    }
+                    None => {
+                        if let Some(text) = self.copy_target() {
+                            self.copy(text);
+                        }
+                    }
                 }
             }
             Action::CopyHash => {

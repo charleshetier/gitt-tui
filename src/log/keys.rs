@@ -62,6 +62,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("refresh", "R"),
     ("root", "r"),
     ("copy", "y"),
+    ("select-lines", "V"),
     ("next", "n"),
     ("previous", "N"),
     ("help", "?"),
@@ -69,6 +70,10 @@ pub const BINDINGS: &[(&str, &str)] = &[
 
 pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
+        // Coller se tient sous la même touche que partout ailleurs.
+        if key.code == KeyCode::Char('v') && app.prompt.is_some() && !app.help {
+            return Some(Action::PromptPaste);
+        }
         return (key.code == KeyCode::Char('c')).then_some(Action::Quit);
     }
     // La liste des branches reçoit les lettres telles quelles, et les touches de déplacement.
@@ -121,6 +126,7 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::Refresh,
         KeyCode::Char('r') => Action::RootHere,
         KeyCode::Char('y') => Action::CopySelected,
+        KeyCode::Char('V') => Action::PickLines,
         KeyCode::Char('n') => Action::Step(1),
         KeyCode::Char('N') => Action::Step(-1),
         KeyCode::Tab => Action::Sibling(1),

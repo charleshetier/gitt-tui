@@ -39,11 +39,13 @@ gitmerge path/to/repo
 
 Press `?` inside any of the tools for the list of shortcuts, or run it with `--help`.
 
-A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, `R` reads again from git, `q` and `Esc` go back.
+A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, `R` reads again from git, `q` and `Esc` go back. `V` takes lines of a diff to copy, and `Ctrl+V` pastes into a search.
 
 `gitchange` compares the working tree and the index to HEAD, and lists the untracked files too. `Enter` opens the diff of a file, `Enter` again the whole file; `R` reads the changes again. The selection with the mouse, the search with `/` and the wrapping with `z` work as in `gitlog`; what belongs to the graph (commit search, branch commands, `H`) is not there.
 
 Drag the mouse over the code of a diff to select it: the text is copied to the clipboard when the button is released.
+
+`V` does the same without the mouse. It takes the first line of code shown, `j` and `k` grow or shrink the selection, `y` copies it and `Esc` drops it — so scroll the first line you want to the top, then take as many as you need. `y` with nothing selected keeps its usual meaning: the commit hash, the file path, or the branch name under the cursor.
 
 Press `H` in the graph to jump to the HEAD commit, without opening it.
 
@@ -70,9 +72,13 @@ Inside a conflict, the colour comes in three shades: the whole block wears the f
 
 The result is edited as in vi, with the cursor of the terminal: a block over the character in normal mode, a bar between two characters while you type, where the next one will land. The keys are commands in normal mode; `i`, `a`, `I`, `A`, `o`, `O` or `Enter` switch to insert mode, where they are typed, and `Esc` comes back. `h` `l`, `w` `b` `e`, `0` `$` `^` move in the line, `x` deletes a character, `dd` a line, `u` undoes and `Ctrl+R` redoes, block choices included.
 
+Copying and pasting follow vi as well, and the register is shared with the system clipboard: what you copy here pastes elsewhere, and what you copied elsewhere pastes here. `yy` copies the line, `p` and `P` paste it after or before, `v` and `V` select by characters or by whole lines — the motion keys extend the selection, `y` copies it, `d` or `x` cuts it, `Esc` drops it. A paste knows what it holds: lines land between two lines, a piece of a line lands inside one. `dd` and `x` fill the register too, as they do in vi. `Ctrl+V` pastes wherever you are, insert mode and the search bar included.
+
+Without a system clipboard — a remote session, a terminal with no display server — the register still works between the three tools of one window, and the status bar says so rather than failing quietly.
+
 `Ctrl+S` writes the result to the file and nothing more. `S` writes it and stages the file (`git add`), which tells git its conflict is resolved, then opens the next file that still waits; it refuses while a conflict of the file is not settled. When every file is staged, the tool says how to conclude: `git commit` for a merge, `git rebase --continue` for a rebase. Quitting asks first when a result is not written.
 
-`/` searches the result, `z` wraps the long lines, `y` copies the line under the cursor and `R` reads the conflicts again from git, as in the other tools.
+`/` searches the result, `z` wraps the long lines and `R` reads the conflicts again from git, as in the other tools.
 
 ### Asking a model
 
@@ -135,11 +141,11 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-with-a-note`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-with-a-note`
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 

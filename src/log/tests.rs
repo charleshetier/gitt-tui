@@ -332,8 +332,8 @@ fn copy_step_and_help_shortcuts() {
     app.apply(Action::ToggleHelp);
     let help = screen(&mut app, 110, 30);
     println!("{help}");
-    assert!(help.contains("Keyboard shortcuts") && help.contains("Copy the commit hash, the file path"));
-    assert!(help.contains("╰") && help.contains("Scroll the graph or the pane"));
+    assert!(help.contains("Keyboard shortcuts") && help.contains("Copy the selection, else the hash"));
+    assert!(help.contains("╰") && help.contains("the wheel scrolls it"));
     app.apply(Action::Move(1));
     app.apply(Action::Back { quit: true });
     assert!(!app.help && !app.should_quit);
@@ -1171,7 +1171,9 @@ fn w_wraps_long_lines() {
     assert_eq!(found[(x, y)].bg, Color::Indexed(208));
     app.apply(Action::Back { quit: false });
 
-    // Le fichier ajouté, sur une seule colonne.
+    // Le fichier ajouté, sur une seule colonne. La sélection faite plus haut
+    // s'efface au premier Échap, comme une recherche : il en faut un de plus.
+    app.apply(Action::Back { quit: false });
     app.apply(Action::Back { quit: false });
     app.apply(Action::Move(-1));
     app.apply(Action::Open);
@@ -1819,6 +1821,54 @@ fn branch_hierarchy_view() {
     assert!(app.hierarchy.is_some());
     app.apply(Action::ToggleHierarchy);
     assert!(app.hierarchy.is_none());
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `V` prend des lignes du diff au clavier, `j` l'étend, `y` les copie, et
+/// `Échap` abandonne. C'est le pendant, sans souris, de la sélection au pointeur.
+#[test]
+fn the_keyboard_selects_lines_of_a_diff() {
+    let dir = std::env::temp_dir().join(format!("gitlog-test-pick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("notes.txt"), "alpha\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "Base"]);
+    let added: String = (1..=8).map(|number| format!("ligne {number}\n")).collect();
+    std::fs::write(dir.join("notes.txt"), format!("alpha\n{added}")).unwrap();
+    git(&dir, &["commit", "-q", "-am", "Ajout"]);
+
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    app.apply(Action::Open);
+    wait(&mut app, "fichiers", |app| app.pane.as_ref().is_some_and(|pane| matches!(pane.files, FilesState::Ready(_))));
+    app.apply(Action::Open);
+    wait(&mut app, "diff", |app| app.pane.as_ref().and_then(|pane| pane.diff.as_ref()).is_some_and(|diff| diff.done));
+
+    // Hors d'un diff il n'y a rien à prendre ; ici, la sélection commence en haut.
+    app.apply(Action::PickLines);
+    assert!(app.selected_text().is_some(), "une ligne est prise");
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("j k extend") && shown.contains("y copies"), "{shown}");
+
+    // Trois lignes, puis la copie : elle emporte le code, sans les numéros.
+    app.apply(Action::Move(1));
+    app.apply(Action::Move(1));
+    let taken = app.selected_text().expect("trois lignes");
+    assert_eq!(taken.lines().count(), 3, "{taken:?}");
+    assert!(taken.lines().all(|line| !line.trim().is_empty()), "{taken:?}");
+    app.apply(Action::CopySelected);
+    assert!(app.selected_text().is_none(), "copier referme la sélection");
+    assert!(app.flash().is_some_and(|said| said.contains("Copied 3 lines")), "{:?}", app.flash());
+
+    // Échap abandonne sans rien copier, et ne referme pas le diff pour autant.
+    app.apply(Action::PickLines);
+    app.apply(Action::Back { quit: false });
+    assert!(app.selected_text().is_none());
+    assert!(app.pane.as_ref().is_some_and(|pane| pane.diff.is_some()), "le diff reste ouvert");
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

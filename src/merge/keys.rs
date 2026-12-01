@@ -67,7 +67,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("stage", "S"),
     ("refresh", "R"),
     ("wrap", "z"),
-    ("copy", "y"),
+    ("copy-line", "y"),
     ("find", "/"),
     ("help", "?"),
     ("left", "h"),
@@ -87,6 +87,10 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("delete-char", "x"),
     ("delete-line", "d"),
     ("undo", "u"),
+    ("paste", "p"),
+    ("paste-before", "P"),
+    ("select", "v"),
+    ("select-lines", "V"),
     ("propose", "alt+m"),
     ("propose-with-a-note", "alt+M"),
 ];
@@ -105,6 +109,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     }
     if app.prompt.is_some() {
         return Some(match key.code {
+            KeyCode::Char('v') if ctrl => Action::PromptPaste,
             KeyCode::Char(c) if !ctrl && !alt => Action::PromptKey(c),
             KeyCode::Backspace => Action::PromptBackspace,
             KeyCode::Enter => Action::PromptSubmit,
@@ -140,12 +145,29 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             return answered;
         }
     }
+    // Une sélection est en cours : ces touches agissent dessus, les mouvements
+    // l'étendent d'eux-mêmes puisqu'ils déplacent le curseur.
+    if app.pick.is_some() && app.mode == Mode::Normal {
+        let answered = match key.code {
+            KeyCode::Char('y') => Some(Action::Yank),
+            KeyCode::Char('d' | 'x') => Some(Action::Cut),
+            KeyCode::Esc => Some(Action::Unpick),
+            _ => None,
+        };
+        if answered.is_some() {
+            return answered;
+        }
+    }
     // Le modèle travaille : on peut y renoncer.
     if app.pending.is_some() && app.mode == Mode::Normal && key.code == KeyCode::Esc {
         return Some(Action::Refuse);
     }
     if ctrl && key.code == KeyCode::Char('s') {
         return Some(Action::Save);
+    }
+    // Coller sous la touche que tout le monde connaît, dans les deux modes.
+    if ctrl && key.code == KeyCode::Char('v') {
+        return Some(Action::Edit(Edit::Paste { before: app.mode == Mode::Insert }));
     }
     // En mode normal, les touches sont des commandes : celles qu'on a
     // redéfinies se lisent comme celles d'origine. En insertion, elles
@@ -203,8 +225,9 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('S') => Action::Stage,
         KeyCode::Char('R') => Action::Reload,
         KeyCode::Char('z') => Action::Wrap,
-        KeyCode::Char('y') => Action::Copy,
         KeyCode::Char('/') => Action::Find,
+        KeyCode::Char('v') => Action::Pick { lines: false },
+        KeyCode::Char('V') => Action::Pick { lines: true },
         _ => return None,
     })
 }

@@ -62,6 +62,12 @@ pub enum Edit {
     Backspace,
     Delete,
     DeleteLine,
+    /// `yy` : copie la ligne, entière.
+    YankLine,
+    /// `p` et `P` : colle après, ou avant.
+    Paste {
+        before: bool,
+    },
     Undo,
     Redo,
 }
@@ -119,9 +125,15 @@ impl Keys {
                 _ => Read::Pass,
             },
             Mode::Normal => {
-                if self.pending.take() == Some('d') {
-                    // Toute autre suite annule la commande.
-                    return if key.code == KeyCode::Char('d') && !ctrl { Read::Edit(Edit::DeleteLine) } else { Read::Wait };
+                // Les commandes à deux temps : la seconde touche doit répéter la
+                // première, toute autre suite annule.
+                if let Some(waited) = self.pending.take() {
+                    let done = key.code == KeyCode::Char(waited) && !ctrl;
+                    return match (done, waited) {
+                        (true, 'd') => Read::Edit(Edit::DeleteLine),
+                        (true, _) => Read::Edit(Edit::YankLine),
+                        (false, _) => Read::Wait,
+                    };
                 }
                 let KeyCode::Char(c) = key.code else { return Read::Pass };
                 if ctrl || alt {
@@ -144,8 +156,10 @@ impl Keys {
                     'o' => Edit::Insert(Entry::Below),
                     'O' => Edit::Insert(Entry::Above),
                     'u' => Edit::Undo,
-                    'd' => {
-                        self.pending = Some('d');
+                    'p' => Edit::Paste { before: false },
+                    'P' => Edit::Paste { before: true },
+                    'd' | 'y' => {
+                        self.pending = Some(c);
                         return Read::Wait;
                     }
                     _ => return Read::Pass,

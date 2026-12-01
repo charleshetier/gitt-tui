@@ -9,11 +9,11 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::kit::edit::{self, Mode};
 use crate::kit::paint::{
-    ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
+    ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SELECT_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
     draw_flash, draw_help, draw_panel, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
-use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, Review, SCROLL_MARGIN, Sheet};
+use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, Pick, Review, SCROLL_MARGIN, Sheet};
 use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
@@ -92,7 +92,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // La proposition ne se teinte que dans le fichier où elle est.
     let proposed = app.review.as_ref().filter(|review| review.file == app.current).map(|review| review.seg);
-    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed };
+    let cursor = app.sheet().map(|sheet| (sheet.row, sheet.col));
+    let pick = app.pick.zip(cursor).map(|(pick, (row, col))| (pick, row, col));
+    let view = View { wrap: app.wrap, mode: app.mode, syntax: app.syntax, proposed, pick };
     // Le fichier ouvert, ou ce qui tient lieu de document : un refus, ou la fin.
     let (message, caret) = match app.files.get_mut(app.current).map(|file| &mut file.state) {
         Some(FileState::Open(sheet)) => {
@@ -205,6 +207,8 @@ struct View {
     wrap: bool,
     mode: Mode,
     syntax: bool,
+    /// Sélection en cours, et le curseur qui en tient l'autre bout.
+    pick: Option<(Pick, usize, usize)>,
     /// Bloc où se trouve la proposition à l'examen, s'il est dans ce fichier.
     proposed: Option<usize>,
 }
@@ -493,6 +497,15 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
             let mid = (mid_x, y, cols.mid.1);
             let mid_marks = mid_text.as_deref().map(|text| marks(1, text)).unwrap_or_default();
             let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0, proposed).or(on_cursor.then_some((SEL_BG, SEL_BG)));
+            // Ce qu'une sélection prend passe devant les mots qui diffèrent :
+            // pendant qu'on la pose, c'est elle qu'on regarde.
+            let taken = view.pick.zip(mid_text.as_deref()).and_then(|((pick, row_at, col), text)| {
+                pick.marked(row.row, (row_at, col), text.chars().count()).map(|range| vec![range])
+            });
+            let (mid_marks, mid_bg) = match taken {
+                Some(marks) => (marks, Some((mid_bg.map_or(Color::Reset, |(bg, _)| bg), SELECT_BG))),
+                None => (mid_marks, mid_bg),
+            };
             let mid_content = content(row.number, &mid_text, 1);
             match &mid_content {
                 Some((number, text, tints)) => {
@@ -604,8 +617,15 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
         draw_find_bar(buf, area, "find:", query, editing, &find_status(query, current, count));
         return;
     }
-    let badge = if app.mode == Mode::Insert { Color::LightGreen } else { ACCENT };
-    let mut x = put(buf, area.x, area.y, end, &format!(" {} ", app.mode.label()), Style::new().fg(Color::Black).bg(badge).add_modifier(Modifier::BOLD));
+    // Une sélection en cours a son propre nom et sa propre couleur : on n'est
+    // plus tout à fait en mode normal.
+    let (name, badge) = match (&app.pick, app.mode) {
+        (Some(pick), _) if pick.lines => ("V-LINE", Color::LightMagenta),
+        (Some(_), _) => ("VISUAL", Color::LightMagenta),
+        (None, Mode::Insert) => (Mode::Insert.label(), Color::LightGreen),
+        (None, mode) => (mode.label(), ACCENT),
+    };
+    let mut x = put(buf, area.x, area.y, end, &format!(" {name} "), Style::new().fg(Color::Black).bg(badge).add_modifier(Modifier::BOLD));
     let help_x = put_right(buf, x, area.y, end, "? help", base.fg(DIM));
     let end = help_x.saturating_sub(2);
     let Some(sheet) = app.sheet() else { return };
@@ -737,16 +757,16 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Editing the result · Esc goes back to normal mode"),
     ("i a I A", "Insert at / after the cursor, at the line start / end"),
     ("o O  Enter", "Insert on a new line below / above; Enter: at the cursor"),
-    ("dd  x", "Delete the line / the character"),
-    ("u  Ctrl+R", "Undo / redo"),
+    ("dd  x", "Delete the line / the character; u undoes, Ctrl+R redoes"),
+    ("yy  p P", "Copy the line · paste it after / before"),
+    ("v  V", "Select by characters / by lines: y copies, d cuts"),
     ("", ""),
     ("", "Model"),
     ("Alt+M", "Ask the model to resolve the conflict · with Shift: add a note"),
     ("Enter Esc", "Keep / refuse its proposal · e why · Tab another idea"),
     ("", ""),
     ("", "Other"),
-    ("y  z", "Copy the line; wrap or cut the long lines"),
-    ("? · q", "Show or hide this panel · quit, asking if a result waits"),
+    ("z  ? q", "Wrap or cut the long lines · this panel · quit"),
 ];
 
 #[cfg(test)]

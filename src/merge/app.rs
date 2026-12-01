@@ -9,7 +9,7 @@ use crate::ai::{Ask, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
 use crate::kit::git::Repo;
-use crate::kit::notice::{Clipboard, Flash};
+use crate::kit::notice::{Clipboard, Copied, Flash};
 use crate::kit::syntax::Tinter;
 use crate::merge::git::{self, Incoming, Unmerged, Versions};
 use crate::merge::model::{Doc, Kind, Pos, Segment, Side, Snapshot, State};
@@ -303,7 +303,18 @@ pub enum Action {
     Stage,
     Reload,
     Wrap,
-    Copy,
+    /// `v` et `V` : commencer une sélection, par caractères ou par lignes.
+    Pick {
+        lines: bool,
+    },
+    /// `Échap` : abandonner la sélection.
+    Unpick,
+    /// `y` sur une sélection : la copier.
+    Yank,
+    /// `Ctrl+V` dans une saisie : y coller le presse-papiers.
+    PromptPaste,
+    /// `d` ou `x` sur une sélection : la couper.
+    Cut,
     Find,
     PromptKey(char),
     PromptBackspace,
@@ -360,6 +371,43 @@ impl Review {
     }
 }
 
+/// Une sélection en cours, à la manière de vi : son ancre, et si elle prend les
+/// lignes entières. L'autre bout, c'est le curseur — les mouvements l'étendent
+/// sans rien avoir à faire de plus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub row: usize,
+    pub col: usize,
+    pub lines: bool,
+}
+
+impl Pick {
+    /// Les rangées prises, de la première à la dernière.
+    pub fn rows(&self, cursor: usize) -> std::ops::RangeInclusive<usize> {
+        self.row.min(cursor)..=self.row.max(cursor)
+    }
+
+    /// Ce qui est pris dans une rangée, en caractères : rien si elle est hors de
+    /// la sélection. Une ligne entière vaut `0..len`.
+    pub fn marked(&self, row: usize, cursor: (usize, usize), len: usize) -> Option<std::ops::Range<usize>> {
+        let (top, bottom) = (self.row.min(cursor.0), self.row.max(cursor.0));
+        if row < top || row > bottom {
+            return None;
+        }
+        if self.lines {
+            return Some(0..len.max(1));
+        }
+        // Les deux bouts d'une sélection de caractères, dans l'ordre de lecture.
+        let (first, last) = match (self.row, self.col) <= cursor {
+            true => ((self.row, self.col), cursor),
+            false => (cursor, (self.row, self.col)),
+        };
+        let from = if row == first.0 { first.1 } else { 0 };
+        let to = if row == last.0 { (last.1 + 1).min(len) } else { len };
+        Some(from..to.max(from))
+    }
+}
+
 /// Ce que la saisie du bas attend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
@@ -385,6 +433,8 @@ pub struct App {
     /// Recherche ou consigne en cours de saisie.
     pub prompt: Option<String>,
     pub asking: Asking,
+    /// Sélection en cours dans le résultat.
+    pub pick: Option<Pick>,
     /// Demande au modèle en cours, et proposition à l'examen.
     pub pending: Option<Pending>,
     pub review: Option<Review>,
@@ -417,6 +467,7 @@ impl App {
             help: false,
             prompt: None,
             asking: Asking::Find,
+            pick: None,
             pending: None,
             review: None,
             before_find: None,
@@ -537,7 +588,10 @@ impl App {
                     self.jump(delta, true);
                 }
             }
-            Action::File(delta) => self.switch_file(delta),
+            Action::File(delta) => {
+                self.unpick();
+                self.switch_file(delta);
+            }
             Action::Change(delta) => self.jump(delta, false),
             Action::Take(side) => {
                 let seg = self.sheet().map(|sheet| sheet.pos().seg);
@@ -557,12 +611,13 @@ impl App {
                 self.wrap = !self.wrap;
                 self.flash.set(if self.wrap { "Long lines wrap" } else { "Long lines are cut" });
             }
-            Action::Copy => {
-                if let Some(line) = self.sheet().and_then(Sheet::line).map(str::to_string) {
-                    let told = self.clipboard.copy_and_tell(&line);
-                    self.flash.set(told);
-                }
+            Action::Pick { lines } => self.pick(lines),
+            Action::Unpick => {
+                self.pick = None;
+                self.flash.set("Selection dropped");
             }
+            Action::Yank => self.yank(false),
+            Action::Cut => self.yank(true),
             Action::Find => self.open_find(),
             Action::Propose { note } => match note {
                 true => self.open_note(),
@@ -592,6 +647,14 @@ impl App {
                     if live {
                         self.find_live();
                     }
+                }
+            }
+            Action::PromptPaste => {
+                // Coller dans une saisie, c'est taper son contenu d'un coup.
+                let pasted = self.clipboard.paste().map(|(text, _)| text);
+                let Some(line) = pasted.as_deref().and_then(|text| text.lines().next()) else { return };
+                for letter in line.to_string().chars() {
+                    self.apply(Action::PromptKey(letter));
                 }
             }
             Action::PromptSubmit => match self.asking {
@@ -626,6 +689,8 @@ impl App {
 
     /// Applique une commande d'édition au résultat.
     fn edit(&mut self, edit: Edit) {
+        // Le registre se lit avant d'emprunter la feuille.
+        let pasted = matches!(edit, Edit::Paste { .. }).then(|| self.clipboard.paste()).flatten();
         let mode = self.mode;
         let Some(sheet) = self.sheet_mut() else { return };
         sheet.settle(mode);
@@ -636,6 +701,9 @@ impl App {
         let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
         let mut next_mode = mode;
         let mut said = None;
+        // Ce que la commande copie, mis au registre une fois la feuille rendue.
+        let mut yanked = None;
+        let mut picked_no_more = false;
         match edit {
             Edit::Left => sheet.col = sheet.col.saturating_sub(1),
             Edit::Right => sheet.col = (sheet.col + 1).min(edit::last_col(&line, mode)),
@@ -648,6 +716,7 @@ impl App {
             Edit::Insert(entry) => {
                 sheet.record();
                 next_mode = Mode::Insert;
+                picked_no_more = true;
                 match entry {
                     Entry::Here => {}
                     Entry::After => sheet.col = (sheet.col + 1).min(line.chars().count()),
@@ -707,6 +776,46 @@ impl App {
                     said = Some("No line to delete here");
                 }
             }
+            Edit::YankLine => match sheet.doc.line(pos) {
+                Some(line) => yanked = Some(line.to_string()),
+                None => said = Some("No line to copy here"),
+            },
+            Edit::Paste { before } => match &pasted {
+                None => said = Some("Nothing to paste"),
+                Some((text, Copied::Lines)) => {
+                    sheet.record();
+                    // Les lignes s'ouvrent l'une après l'autre, chacune sous la
+                    // précédente : la première au-dessus ou au-dessous, selon.
+                    let (mut at, mut below) = (pos, !before);
+                    for added in text.split('\n') {
+                        at = sheet.doc.open_line(at, below);
+                        let mut col = 0;
+                        for letter in added.chars() {
+                            (at, col) = sheet.doc.insert_char(at, col, letter);
+                        }
+                        below = true;
+                    }
+                    sheet.go(at, 0);
+                    sheet.changed(number);
+                }
+                Some((text, Copied::Chars)) => {
+                    sheet.record();
+                    // Après le curseur, comme le veut `p`, sauf en fin de ligne.
+                    let start = match before {
+                        true => sheet.col,
+                        false => (sheet.col + 1).min(line.chars().count()),
+                    };
+                    let (mut at, mut col) = (pos, start);
+                    for letter in text.chars() {
+                        (at, col) = match letter {
+                            '\n' => sheet.doc.split_line(at, col),
+                            letter => sheet.doc.insert_char(at, col, letter),
+                        };
+                    }
+                    sheet.go(at, col.saturating_sub(1));
+                    sheet.changed(number);
+                }
+            },
             Edit::Undo | Edit::Redo => {
                 let (from, to) = if edit == Edit::Undo { (&mut sheet.undo, &mut sheet.redo) } else { (&mut sheet.redo, &mut sheet.undo) };
                 match from.pop() {
@@ -724,6 +833,13 @@ impl App {
         sheet.settle(next_mode);
         sheet.keep_column();
         self.mode = next_mode;
+        if picked_no_more {
+            self.pick = None;
+        }
+        if let Some(text) = yanked {
+            let told = self.clipboard.yank_and_tell(&text, Copied::Lines);
+            self.flash.set(told);
+        }
         if let Some(said) = said {
             self.flash.set(said);
         }
@@ -853,6 +969,12 @@ impl App {
     }
 
     /// Quitte le mode insertion, comme le ferait `Esc`.
+    /// La sélection ne suit pas ailleurs : changer de fichier ou se mettre à
+    /// écrire l'abandonne.
+    fn unpick(&mut self) {
+        self.pick = None;
+    }
+
     fn leave_insert(&mut self) {
         if self.mode == Mode::Insert {
             self.edit(Edit::Leave);
@@ -943,6 +1065,103 @@ impl App {
     }
 
     /// `/` : ouvre la saisie d'une recherche dans le résultat.
+    /// `v` et `V` : commence une sélection, ou change son grain, ou l'abandonne
+    /// si on redemande le même.
+    fn pick(&mut self, lines: bool) {
+        self.leave_insert();
+        let Some(sheet) = self.sheet() else { return };
+        let (row, col) = (sheet.row, sheet.col);
+        self.pick = match self.pick {
+            Some(pick) if pick.lines == lines => None,
+            Some(pick) => Some(Pick { lines, ..pick }),
+            None => Some(Pick { row, col, lines }),
+        };
+        self.flash.set(match (&self.pick, lines) {
+            (None, _) => "Selection dropped",
+            (Some(_), true) => "Selecting lines · y copies · d cuts · Esc drops it",
+            (Some(_), false) => "Selecting · y copies · d cuts · Esc drops it",
+        });
+    }
+
+    /// Le texte de la sélection, et ce qu'il tient.
+    fn picked(&self) -> Option<(String, Copied)> {
+        let pick = self.pick?;
+        let sheet = self.sheet()?;
+        let kind = if pick.lines { Copied::Lines } else { Copied::Chars };
+        let mut taken: Vec<String> = Vec::new();
+        for row in pick.rows(sheet.row) {
+            let Some(line) = sheet.doc.line(sheet.doc.at_row(row)) else {
+                // Une rangée sans ligne de résultat : les colonnes des côtés y
+                // sont seules, il n'y a rien à copier.
+                if pick.lines {
+                    continue;
+                }
+                taken.push(String::new());
+                continue;
+            };
+            let Some(range) = pick.marked(row, (sheet.row, sheet.col), line.chars().count()) else { continue };
+            match pick.lines {
+                true => taken.push(line.to_string()),
+                false => taken.push(line.chars().skip(range.start).take(range.len()).collect()),
+            }
+        }
+        Some((taken.join("\n"), kind))
+    }
+
+    /// `y` et `d` sur une sélection : la copier, et la retirer s'il le faut.
+    fn yank(&mut self, cut: bool) {
+        let Some((text, kind)) = self.picked() else { return };
+        let Some(pick) = self.pick.take() else { return };
+        let told = self.clipboard.yank_and_tell(&text, kind);
+        if cut {
+            self.remove(pick, &text, kind);
+        }
+        self.flash.set(match cut {
+            true => told.replacen("Copied", "Cut", 1),
+            false => told,
+        });
+    }
+
+    /// Retire du résultat ce que la sélection tenait.
+    fn remove(&mut self, pick: Pick, text: &str, kind: Copied) {
+        let mode = self.mode;
+        let Some(sheet) = self.sheet_mut() else { return };
+        let rows = pick.rows(sheet.row);
+        let (first, count) = (*rows.start(), rows.count());
+        let number = sheet.doc.line_number(sheet.doc.at_row(first));
+        sheet.record();
+        match kind {
+            // Des lignes entières s'enlèvent l'une après l'autre : la suivante
+            // prend chaque fois la place de celle qui part.
+            Copied::Lines => {
+                for _ in 0..count {
+                    let pos = sheet.doc.at_row(first.min(sheet.doc.rows().saturating_sub(1)));
+                    if !sheet.doc.delete_line(pos) {
+                        break;
+                    }
+                }
+                sheet.row = first;
+                sheet.col = 0;
+            }
+            // Des caractères s'effacent par la fin : un retour arrière en tête
+            // de ligne recolle les deux lignes, ce qui règle le cas d'une
+            // sélection à cheval sur plusieurs.
+            Copied::Chars => {
+                let last = *pick.rows(sheet.row).end();
+                let ahead = (pick.row, pick.col).max((sheet.row, sheet.col));
+                let (mut pos, mut col) = (sheet.doc.at_row(last), ahead.1 + 1);
+                col = col.min(sheet.doc.line(pos).map_or(0, |line| line.chars().count()));
+                for _ in 0..text.chars().count() {
+                    (pos, col) = sheet.doc.backspace(pos, col);
+                }
+                sheet.go(pos, col);
+            }
+        }
+        sheet.changed(number);
+        sheet.settle(mode);
+        sheet.keep_column();
+    }
+
     /// `Alt+Maj+M` : une consigne de plus pour le modèle, avant de demander.
     fn open_note(&mut self) {
         self.leave_insert();

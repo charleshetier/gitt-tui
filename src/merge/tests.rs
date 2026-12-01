@@ -768,3 +768,100 @@ fn colour_of(app: &mut App, needle: &str) -> Option<Color> {
     }
     None
 }
+
+/// Copier-coller dans le résultat, à la manière de vi : `yy` prend la ligne,
+/// `p` la repose, et le registre vit même sans presse-papiers système — ce qui
+/// est le cas ici, comme sur une machine distante.
+#[test]
+fn yanking_and_pasting_lines() {
+    let dir = make_conflict("yank", &[]);
+    let mut app = open(&dir);
+    press(&mut app, ">");
+    let before = text(&app);
+    let line = app.sheet().unwrap().line().unwrap().to_string();
+
+    press(&mut app, "yy");
+    assert!(screen(&mut app, 100, 14).contains("Copied"), "la copie se dit");
+    press(&mut app, "p");
+    let after = text(&app);
+    assert_eq!(after.lines().count(), before.lines().count() + 1, "une ligne de plus");
+    assert_eq!(after.lines().filter(|shown| *shown == line).count(), 2, "{after}");
+    assert_eq!(app.sheet().unwrap().doc.line_number(app.sheet().unwrap().pos()), 2, "le curseur suit la ligne collée");
+
+    // `P` la pose au-dessus, et `u` défait chaque collage.
+    press(&mut app, "P");
+    assert_eq!(text(&app).lines().filter(|shown| *shown == line).count(), 3);
+    press(&mut app, "uu");
+    assert_eq!(text(&app), before, "deux collages, deux défaits");
+}
+
+/// `v` prend des caractères, `V` des lignes ; `y` copie, `d` coupe, `Échap`
+/// abandonne. Les mouvements étendent la sélection puisqu'ils bougent le curseur.
+#[test]
+fn selecting_by_characters_and_by_lines() {
+    let dir = make_conflict("pick", &[]);
+    let mut app = open(&dir);
+    press(&mut app, ">");
+    let before = text(&app);
+
+    // Le mode se nomme, et la sélection se dit dans la ligne d'état.
+    press(&mut app, "v");
+    assert!(app.pick.is_some());
+    let shown = screen(&mut app, 100, 14);
+    assert!(shown.contains("VISUAL") && shown.contains("y copies"), "{shown}");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.pick.is_none(), "Échap abandonne");
+
+    // Les trois premiers caractères, coupés : la ligne en garde la fin.
+    let line = app.sheet().unwrap().line().unwrap().to_string();
+    press(&mut app, "vll");
+    press(&mut app, "d");
+    let kept: String = line.chars().skip(3).collect();
+    assert_eq!(app.sheet().unwrap().line().unwrap(), kept, "{}", text(&app));
+    assert!(screen(&mut app, 100, 14).contains("Cut:"), "la coupe se dit");
+    // Ce qui est coupé se recolle ailleurs.
+    press(&mut app, "$p");
+    assert_eq!(app.sheet().unwrap().line().unwrap(), format!("{kept}{}", &line[..3]));
+    press(&mut app, "uu");
+    assert_eq!(text(&app), before);
+
+    // `V` prend les lignes entières : deux lignes copiées, puis collées en bas.
+    press(&mut app, "V");
+    assert!(screen(&mut app, 100, 14).contains("V-LINE"));
+    press(&mut app, "jy");
+    assert!(app.pick.is_none(), "copier referme la sélection");
+    press(&mut app, "Gp");
+    let after = text(&app);
+    assert_eq!(after.lines().count(), before.lines().count() + 2, "{after}");
+    // Le curseur était sur le conflit, deuxième ligne : ce sont elle et la suivante.
+    let taken = before.lines().skip(1).take(2).collect::<Vec<_>>().join("\n");
+    assert!(after.ends_with(&format!("{taken}\n")), "{after}");
+}
+
+/// Une sélection ne survit ni à l'insertion, ni au changement de fichier.
+#[test]
+fn a_selection_does_not_outlive_its_moment() {
+    let dir = make_conflict("pick-gone", &[]);
+    let mut app = open(&dir);
+    press(&mut app, "v");
+    press(&mut app, "i");
+    assert!(app.pick.is_none(), "se mettre à écrire abandonne la sélection");
+    key(&mut app, KeyCode::Esc);
+    press(&mut app, "V");
+    key(&mut app, KeyCode::Tab);
+    assert!(app.pick.is_none(), "changer de fichier aussi");
+}
+
+/// `Ctrl+V` colle dans une saisie : une seule ligne, celle du registre.
+#[test]
+fn pasting_into_a_prompt() {
+    let dir = make_conflict("prompt-paste", &[]);
+    let mut app = open(&dir);
+    press(&mut app, ">");
+    press(&mut app, "yy");
+    let line = app.sheet().unwrap().line().unwrap().to_string();
+    press(&mut app, "/");
+    ctrl(&mut app, 'v');
+    let shown = screen(&mut app, 100, 14);
+    assert!(shown.contains(&format!("find: {line}")), "{shown}");
+}

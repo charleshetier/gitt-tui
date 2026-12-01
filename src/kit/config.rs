@@ -745,6 +745,21 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&as_json(text)).is_ok(), "{}", as_json(text));
     }
 
+    /// Les tables par défaut n'ont ni deux actions sur la même touche, ni deux
+    /// fois le même nom : sans quoi une configuration ne pourrait pas les
+    /// désigner, et le conflit se réglerait dans l'ordre alphabétique.
+    #[test]
+    fn every_action_has_its_own_key() {
+        for tool in Tool::ALL {
+            let (mut keys, mut names) = (HashSet::new(), HashSet::new());
+            for (name, spelling) in tool.bindings() {
+                let key = parse_key(spelling).unwrap_or_else(|| panic!("{spelling} se lit"));
+                assert!(keys.insert(Key::new(key)), "{tool:?} : {spelling} sert deux fois");
+                assert!(names.insert(*name), "{tool:?} : {name} est nommé deux fois");
+            }
+        }
+    }
+
     #[test]
     fn no_file_is_no_configuration() {
         let config = read("empty", &[]);

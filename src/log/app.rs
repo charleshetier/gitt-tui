@@ -442,6 +442,53 @@ pub enum Prompt {
     Code { query: String },
     /// Sous-menu des branches, ouvert par `b` : la touche suivante choisit.
     Branches,
+    /// Sous-menu de copie, ouvert par `y` : la touche suivante dit quoi copier.
+    Copy,
+    /// Le commit porte plusieurs tags, ou plusieurs branches : lequel copier.
+    CopyOne { what: &'static str, names: Vec<String>, sel: usize },
+}
+
+/// Ce que le sous-menu de `y` sait copier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copyable {
+    /// La ligne où l'on est : son hash, son chemin, ou sa branche.
+    Line,
+    Hash,
+    ShortHash,
+    Message,
+    Subject,
+    Author,
+    Date,
+    Tag,
+    Branch,
+    Path,
+    Name,
+    FullPath,
+}
+
+/// Une ligne du sous-menu de copie. Celle qui n'a rien à copier ici reste à sa
+/// place, en retrait : la touche ne change pas de sens d'un commit à l'autre.
+pub struct CopyLine {
+    pub key: char,
+    pub what: Copyable,
+    pub text: String,
+    pub live: bool,
+}
+
+impl CopyLine {
+    fn new(key: char, what: Copyable, text: &str) -> CopyLine {
+        CopyLine { key, what, text: text.to_string(), live: true }
+    }
+
+    /// Une ligne à plusieurs réponses possibles : le premier nom, et combien d'autres.
+    fn named(key: char, what: Copyable, label: &str, names: &[String]) -> CopyLine {
+        let text = match names {
+            [] => format!("{label} · none"),
+            [only] => format!("{label} · {only}"),
+            [first, rest @ ..] => format!("{label} · {first} · +{}", rest.len()),
+        };
+        CopyLine { key, what, text, live: !names.is_empty() }
+    }
 }
 
 pub enum Action {
@@ -457,11 +504,11 @@ pub enum Action {
     ClickCommit(usize),
     ClickFile(usize),
     ClickBranch(usize),
-    /// Copie ce qui est sous le curseur : le chemin d'un fichier, sinon le hash du commit.
     /// `V` dans un diff : prendre des lignes, pour les copier.
     PickLines,
     /// `Ctrl+V` dans une saisie : y coller le presse-papiers.
     PromptPaste,
+    /// `y` : copie ce qui est sélectionné, sinon ouvre le sous-menu de copie.
     CopySelected,
     /// Copie le hash du commit affiché, quel que soit le niveau.
     CopyHash,
@@ -1451,6 +1498,39 @@ impl App {
             };
             return self.apply(next);
         }
+        // Sous-menu de copie : la touche dit quoi, toute autre le referme.
+        if matches!(prompt, Prompt::Copy) {
+            match action {
+                Action::Quit => self.should_quit = true,
+                Action::PromptKey(key) => self.copy_by_key(key),
+                _ => {}
+            }
+            return;
+        }
+        // Plusieurs noms pour une même touche : on choisit dans la liste, ou
+        // par son rang.
+        if let Prompt::CopyOne { what, names, sel } = prompt {
+            let last = names.len().saturating_sub(1);
+            let moved = |delta: isize| sel.saturating_add_signed(delta).min(last);
+            let (sel, picked) = match action {
+                Action::Quit => {
+                    self.should_quit = true;
+                    return;
+                }
+                Action::PromptCancel => return,
+                Action::Move(delta) => (moved(delta), None),
+                Action::PromptKey('j') => (moved(1), None),
+                Action::PromptKey('k') => (moved(-1), None),
+                Action::PromptSubmit => (sel, Some(sel)),
+                Action::PromptKey(digit @ '1'..='9') => (sel, Some(digit as usize - '1' as usize).filter(|rank| *rank <= last)),
+                _ => (sel, None),
+            };
+            match picked.and_then(|rank| names.get(rank)) {
+                Some(name) => self.copy(name.clone()),
+                None => self.prompt = Some(Prompt::CopyOne { what, names, sel }),
+            }
+            return;
+        }
         // Les recherches rapides se relancent d'elles-mêmes, un instant après la dernière frappe.
         let live = |kind: SearchKind| kind.is_live().then(|| Instant::now() + LIVE_DELAY);
         self.prompt = match (prompt, action) {
@@ -1659,6 +1739,136 @@ impl App {
         }
     }
 
+    /// Commit dont on parle : la branche sous le curseur dans la hiérarchie,
+    /// le commit ouvert, sinon celui de la ligne. Les modifications non
+    /// commitées n'en sont pas un.
+    fn focus_commit(&self) -> Option<Oid> {
+        let oid = match (&self.hierarchy, &self.pane) {
+            (Some(_), _) => self.selected_branch().map(|branch| branch.oid),
+            (None, Some(pane)) => Some(pane.oid),
+            (None, None) => self.selected_oid(),
+        };
+        oid.filter(|oid| !oid.is_worktree())
+    }
+
+    /// Fichier dont on parle : celui du diff ouvert, sinon celui de la liste.
+    fn focus_file(&self) -> Option<&FileEntry> {
+        let pane = self.pane.as_ref().filter(|_| self.hierarchy.is_none())?;
+        let FilesState::Ready(files) = &pane.files else { return None };
+        files.get(pane.diff.as_ref().map_or(pane.file_sel, |diff| diff.file))
+    }
+
+    /// Tags, ou branches, posés sur un commit. Un HEAD détaché n'est pas une branche.
+    fn names_on(&self, oid: Oid, tags: bool) -> Vec<String> {
+        let labels = self.labels.get(&oid).into_iter().flatten();
+        let wanted = labels.filter(|label| (label.kind == RefKind::Tag) == tags && !(label.is_head && label.name == "HEAD"));
+        wanted.map(|label| label.name.clone()).collect()
+    }
+
+    /// Le sous-menu de `y`, d'après ce qu'on regarde : un commit, un fichier,
+    /// une branche de la hiérarchie.
+    pub fn copy_menu(&self) -> Vec<CopyLine> {
+        let (commit, file) = (self.focus_commit(), self.focus_file());
+        let mut lines = Vec::new();
+        // `yy` : ce que la ligne désigne, comme `yy` copie la ligne dans un éditeur.
+        let line = match (&self.hierarchy, file, commit) {
+            (Some(_), ..) => self.selected_branch().map(|_| "this line: the branch"),
+            (None, Some(_), _) => Some("this line: the path"),
+            (None, None, Some(_)) => Some("this line: the hash"),
+            (None, None, None) => None,
+        };
+        if let Some(text) = line {
+            lines.push(CopyLine::new('y', Copyable::Line, text));
+        }
+        if let Some(oid) = commit {
+            lines.push(CopyLine::new('c', Copyable::Hash, "commit hash"));
+            lines.push(CopyLine::new('h', Copyable::ShortHash, "short hash"));
+            lines.push(CopyLine::new('m', Copyable::Message, "message, whole"));
+            lines.push(CopyLine::new('s', Copyable::Subject, "subject"));
+            lines.push(CopyLine::new('a', Copyable::Author, "author"));
+            lines.push(CopyLine::new('d', Copyable::Date, "date"));
+            lines.push(CopyLine::named('t', Copyable::Tag, "tag", &self.names_on(oid, true)));
+            lines.push(CopyLine::named('b', Copyable::Branch, "branch", &self.names_on(oid, false)));
+        }
+        if file.is_some() {
+            lines.push(CopyLine::new('f', Copyable::Path, "file path"));
+            lines.push(CopyLine::new('n', Copyable::Name, "file name"));
+            lines.push(CopyLine::new('p', Copyable::FullPath, "full path, on the disk"));
+        }
+        lines
+    }
+
+    /// `y` : une sélection se copie tout de suite, comme en mode visuel ; sinon
+    /// le sous-menu s'ouvre, et la touche suivante dit quoi copier.
+    fn copy_or_ask(&mut self) {
+        if let Some(text) = self.selected_text() {
+            self.copy(text);
+            if let Some(view) = self.code_view() {
+                view.select = None;
+            }
+            return;
+        }
+        match self.copy_menu().is_empty() {
+            true => self.flash.set("Nothing to copy here"),
+            false => self.prompt = Some(Prompt::Copy),
+        }
+    }
+
+    /// La touche tapée dans le sous-menu de copie.
+    fn copy_by_key(&mut self, key: char) {
+        let menu = self.copy_menu();
+        let Some(line) = menu.iter().find(|line| line.key == key) else { return };
+        match (line.live, line.what) {
+            (true, what) => self.copy_what(what),
+            (false, Copyable::Tag) => self.flash.set("No tag on this commit"),
+            (false, Copyable::Branch) => self.flash.set("No branch on this commit"),
+            (false, _) => {}
+        }
+    }
+
+    /// Copie une chose précise de ce qu'on regarde. Ce que l'écran ne tient pas
+    /// — le message entier, l'adresse de l'auteur — se demande à git à ce moment.
+    fn copy_what(&mut self, what: Copyable) {
+        let commit = self.focus_commit();
+        let path = self.focus_file().map(|file| file.path.clone());
+        let read = |format: &str| -> Option<Result<String, String>> {
+            let oid = commit?;
+            let asked = output(&self.repo.root, &["log", "-1", &format!("--format={format}"), &oid.to_hex()]);
+            Some(asked.map(|text| text.trim_end().to_string()).map_err(|why| why.to_string()))
+        };
+        let text = match what {
+            Copyable::Line => Ok(self.copy_target()),
+            Copyable::Hash => Ok(commit.map(Oid::to_hex)),
+            Copyable::ShortHash => Ok(commit.map(Oid::short)),
+            Copyable::Message => read("%B").transpose(),
+            Copyable::Subject => read("%s").transpose(),
+            Copyable::Author => read("%an <%ae>").transpose(),
+            Copyable::Date => read("%ci").transpose(),
+            Copyable::Tag | Copyable::Branch => {
+                let tags = what == Copyable::Tag;
+                let mut names = commit.map(|oid| self.names_on(oid, tags)).unwrap_or_default();
+                // Plusieurs noms : une liste où choisir, plutôt que le premier venu.
+                if names.len() > 1 {
+                    let what = if tags { "tag" } else { "branch" };
+                    self.prompt = Some(Prompt::CopyOne { what, names, sel: 0 });
+                    return;
+                }
+                Ok(names.pop())
+            }
+            Copyable::Path => Ok(path),
+            Copyable::Name => Ok(path.map(|path| path.rsplit('/').next().unwrap_or_default().to_string())),
+            Copyable::FullPath => Ok(path.map(|path| {
+                let full = self.repo.root.join(path).display().to_string();
+                if cfg!(windows) { full.replace('/', "\\") } else { full }
+            })),
+        };
+        match text {
+            Ok(Some(text)) => self.copy(text),
+            Ok(None) => self.flash.set("Nothing of that kind to copy here"),
+            Err(why) => self.flash.set(format!("Cannot read the commit: {why}")),
+        }
+    }
+
     /// `Tab` / `Maj+Tab` : fichier voisin depuis un diff ou depuis le fichier
     /// entier, commit voisin depuis la liste des fichiers.
     fn sibling(&mut self, delta: isize) {
@@ -1768,14 +1978,8 @@ impl App {
                 }
             }
             Action::RootHere => self.root_here(),
-            Action::CopySelected | Action::CopyHash => {
-                let branch = self.selected_branch().cloned();
-                match (branch, action) {
-                    (Some(branch), Action::CopyHash) => self.copy(branch.oid.to_hex()),
-                    (Some(branch), _) => self.copy(branch.name),
-                    (None, _) => {}
-                }
-            }
+            Action::CopyHash => self.copy_what(Copyable::Hash),
+            Action::CopyMessage => self.copy_what(Copyable::Message),
             _ => {}
         }
     }
@@ -1800,6 +2004,10 @@ impl App {
             // Coller dans une saisie, c'est taper son contenu d'un coup. Une
             // recherche tient sur une ligne : seule la première est reprise.
             if matches!(action, Action::PromptPaste) {
+                // Un sous-menu attend une touche, pas un texte.
+                if !matches!(self.prompt, Some(Prompt::Input { .. } | Prompt::Code { .. })) {
+                    return;
+                }
                 let pasted = self.clipboard.paste().map(|(text, _)| text);
                 let Some(line) = pasted.as_deref().and_then(|text| text.lines().next()) else { return };
                 for letter in line.to_string().chars() {
@@ -1841,6 +2049,7 @@ impl App {
                 self.prompt = Some(Prompt::Branches);
                 return;
             }
+            Action::CopySelected => return self.copy_or_ask(),
             Action::PickBranches => return self.open_picker(),
             // Cacher les branches distantes quand elles sont seules ramène aux locales.
             Action::ToggleRemotes => {
@@ -1918,48 +2127,31 @@ impl App {
                 (3, 2) | (4, 3) => self.apply(Action::Open),
                 _ => {}
             },
-            Action::ClickCommit(row) => {
-                self.close_diff();
-                self.open_commit(row);
+            // Un clic choisit, il n'ouvre rien : `Entrée` ouvre. Seul un détail
+            // déjà ouvert suit le clic, et depuis un diff on revient à ce détail.
+            Action::ClickCommit(row) if row < self.store.len() => match self.pane.is_some() {
+                true => {
+                    self.close_diff();
+                    self.open_commit(row);
+                }
+                false => self.selected = row,
+            },
+            Action::ClickCommit(_) => {}
+            Action::ClickFile(index) => {
+                if let Some(pane) = self.pane.as_mut().filter(|pane| pane.diff.is_none())
+                    && let FilesState::Ready(files) = &pane.files
+                    && index < files.len()
+                {
+                    pane.file_sel = index;
+                }
             }
-            Action::ClickFile(index) => self.open_file(index),
             // Déjà traitées plus haut, quelle que soit la vue, ou propres à la hiérarchie.
             // Hors d'une saisie, coller n'a nulle part où aller : tout est en lecture.
             Action::ClickBranch(_) | Action::ToggleHelp | Action::CopyFolder | Action::CopyRemote | Action::RootHere | Action::PromptPaste => {}
-            Action::CopySelected => {
-                // Ce qui est sélectionné passe avant le chemin ou le hash.
-                match self.selected_text() {
-                    Some(text) => {
-                        self.copy(text);
-                        if let Some(view) = self.code_view() {
-                            view.select = None;
-                        }
-                    }
-                    None => {
-                        if let Some(text) = self.copy_target() {
-                            self.copy(text);
-                        }
-                    }
-                }
-            }
-            Action::CopyMessage => {
-                // Le libellé seul est à l'écran ; c'est le message entier qu'on
-                // veut, et il se demande à git au moment du clic plutôt que de
-                // tenir en mémoire pour chaque commit du graphe.
-                let Some(oid) = self.pane.as_ref().map(|pane| pane.oid).filter(|oid| !oid.is_worktree()) else {
-                    self.flash.set("No commit open: Alt+Y copies the message of one");
-                    return;
-                };
-                match output(&self.repo.root, &["log", "-1", "--format=%B", &oid.to_hex()]) {
-                    Ok(message) => self.copy(message.trim_end().to_string()),
-                    Err(why) => self.flash.set(format!("Cannot read the message: {why}")),
-                }
-            }
-            Action::CopyHash => {
-                if let Some(hash) = self.current_hash() {
-                    self.copy(hash);
-                }
-            }
+            // Les icônes de copie du détail ; `y` est traité plus haut.
+            Action::CopyMessage => self.copy_what(Copyable::Message),
+            Action::CopyHash => self.copy_what(Copyable::Hash),
+            Action::CopySelected => {}
             Action::Step(delta) => {
                 // Pendant une recherche dans le code, `n` et `N` suivent ses occurrences.
                 if !self.find_step(delta) {

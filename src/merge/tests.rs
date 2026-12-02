@@ -1186,3 +1186,62 @@ fn a_failed_request_tells_why() {
     press(&mut app, ">");
     assert_ne!(text(&app), before);
 }
+
+/// `y` attend son objet, comme dans `gitlog` : `yy` la ligne, `y>` et `y<` un
+/// côté du bloc, `yf` `yn` `yp` le fichier. Copier ne change rien au résultat.
+#[test]
+fn y_names_what_it_copies() {
+    let dir = make_conflict("yank-what", &[]);
+    let mut app = open(&dir);
+    let before = text(&app);
+    let (ours, theirs) = {
+        let sheet = app.sheet().unwrap();
+        let segment = &sheet.doc.segs[sheet.pos().seg];
+        (sheet.doc.ours[segment.left.clone()].join("\n"), sheet.doc.theirs[segment.right.clone()].join("\n"))
+    };
+    assert_ne!(ours, theirs);
+
+    // Le menu se montre tant que `y` attend sa suite.
+    press(&mut app, "y");
+    let menu = screen(&mut app, 100, 16);
+    for part in ["─ Copy ─", "y   this line", ">   ours, for this block", "<   theirs, for this block", "f   file path", "p   full path, on the disk"] {
+        assert!(menu.contains(part), "« {part} » manque : {menu}");
+    }
+    press(&mut app, ">");
+    assert!(!screen(&mut app, 100, 16).contains("─ Copy ─"), "le menu se referme");
+    assert_eq!(app.clipboard.taken(), Some(ours.clone()));
+    press(&mut app, "y<");
+    assert_eq!(app.clipboard.taken(), Some(theirs.clone()));
+    assert_eq!(text(&app), before, "copier ne prend aucun côté");
+
+    // Des lignes entières : `p` les rend sous le curseur.
+    press(&mut app, "p");
+    assert!(text(&app).contains(&theirs));
+    press(&mut app, "u");
+    assert_eq!(text(&app), before);
+
+    // Le fichier, avec les lettres de `gitlog`.
+    let path = app.file().unwrap().entry.path.clone();
+    press(&mut app, "yf");
+    assert_eq!(app.clipboard.taken(), Some(path.clone()));
+    press(&mut app, "yp");
+    assert_eq!(app.clipboard.taken().map(PathBuf::from), Some(app.repo.root.join(&path)));
+    // Une touche qui ne nomme rien annule, et n'agit pas pour son compte.
+    press(&mut app, "yj");
+    assert_eq!(app.clipboard.taken().map(PathBuf::from), Some(app.repo.root.join(&path)));
+    press(&mut app, "y");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.keys.pending().is_none());
+
+    // Hors d'un changement, il n'y a pas de côté à copier.
+    press(&mut app, "gy>");
+    assert!(app.flash().is_some_and(|said| said.contains("No lines on that side")), "{:?}", app.flash());
+
+    // Pendant que le modèle travaille, copier un côté reste permis.
+    press(&mut app, "n");
+    let seg = app.sheet().unwrap().pos().seg;
+    app.waiting_on(seg);
+    press(&mut app, "yy");
+    press(&mut app, "y>");
+    assert_eq!(app.clipboard.taken(), Some(ours));
+}

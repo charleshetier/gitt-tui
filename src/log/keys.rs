@@ -10,7 +10,7 @@ use ratatui::layout::Position;
 
 use crate::kit::config::config;
 use crate::kit::term::Screen;
-use crate::log::app::{Action, App};
+use crate::log::app::{Action, App, Prompt};
 use crate::log::ui;
 
 /// Lignes défilées par cran de molette.
@@ -63,7 +63,6 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("root", "r"),
     ("copy", "y"),
     ("select-lines", "V"),
-    ("copy-message", "alt+y"),
     ("next", "n"),
     ("previous", "N"),
     ("help", "?"),
@@ -95,21 +94,30 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
     }
     // Pendant la saisie d'une recherche, les lettres sont du texte, pas des raccourcis.
     if app.prompt.is_some() && !app.help {
+        // Dans une liste où l'on choisit, les flèches la parcourent.
+        let choosing = matches!(app.prompt, Some(Prompt::CopyOne { .. }));
+        // La touche qui a ouvert le menu de copie, redoublée, vaut `yy` : même
+        // quand un fichier de configuration l'a déplacée.
+        let again = config().keys(app.tool).read(key).is_some_and(|origin| origin.code == KeyCode::Char('y') && origin.modifiers == KeyModifiers::NONE);
+        if again && matches!(app.prompt, Some(Prompt::Copy)) {
+            return Some(Action::PromptKey('y'));
+        }
         return Some(match key.code {
             KeyCode::Char(c) => Action::PromptKey(c),
             KeyCode::Backspace => Action::PromptBackspace,
             KeyCode::Enter => Action::PromptSubmit,
             KeyCode::Esc => Action::PromptCancel,
+            KeyCode::Up if choosing => Action::Move(-1),
+            KeyCode::Down if choosing => Action::Move(1),
             _ => return None,
         });
     }
     // Les touches redéfinies se lisent comme celles d'origine : la répartition
     // qui suit reste celle de l'outil.
     let key = config().keys(app.tool).read(key)?;
-    // Sous Alt, le message entier d'un commit ; `y` reste à tout le reste. Une
-    // touche tenue avec Alt ne vaut jamais la touche seule.
+    // Une touche tenue avec Alt ne vaut jamais la touche seule.
     if key.modifiers.contains(KeyModifiers::ALT) {
-        return (key.code == KeyCode::Char('y')).then_some(Action::CopyMessage);
+        return None;
     }
     Some(match key.code {
         KeyCode::Char('q') => Action::Back { quit: true },

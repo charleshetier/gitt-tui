@@ -631,8 +631,8 @@ impl App {
     /// qui n'est plus celui qu'il a lu.
     fn changes(action: &Action) -> bool {
         match action {
-            // Copier une ligne ne change rien ; le reste de l'édition, si.
-            Action::Edit(Edit::YankLine) => false,
+            // Copier ne change rien ; le reste de l'édition, si.
+            Action::Edit(Edit::YankLine | Edit::YankWhat(_)) => false,
             Action::Edit(_)
             | Action::Take(_)
             | Action::Dismiss
@@ -811,6 +811,10 @@ impl App {
 
     /// Applique une commande d'édition au résultat.
     fn edit(&mut self, edit: Edit) {
+        // `y` suivi d'autre chose que `y` : l'éditeur ne sait pas ce que c'est.
+        if let Edit::YankWhat(what) = edit {
+            return self.yank_what(what);
+        }
         // Le registre se lit avant d'emprunter la feuille.
         let pasted = matches!(edit, Edit::Paste { .. }).then(|| self.clipboard.paste()).flatten();
         let mode = self.mode;
@@ -902,6 +906,8 @@ impl App {
                 Some(line) => yanked = Some(line.to_string()),
                 None => said = Some("No line to copy here"),
             },
+            // Traitée plus haut.
+            Edit::YankWhat(_) => {}
             Edit::Paste { before } => match &pasted {
                 None => said = Some("Nothing to paste"),
                 Some((text, Copied::Lines)) => {
@@ -965,6 +971,63 @@ impl App {
         if let Some(said) = said {
             self.flash.set(said);
         }
+    }
+
+    /// Les lignes d'un côté pour le bloc sous le curseur ; `None` hors d'un
+    /// changement, ou quand ce côté n'y a aucune ligne.
+    fn side_lines(&self, side: Side) -> Option<String> {
+        let sheet = self.sheet()?;
+        let segment = sheet.doc.segs.get(sheet.pos().seg).filter(|segment| segment.kind != Kind::Equal)?;
+        let lines = match side {
+            Side::Left => sheet.doc.ours.get(segment.left.clone())?,
+            Side::Right => sheet.doc.theirs.get(segment.right.clone())?,
+        };
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Le sous-menu de `y` : la touche, ce qu'elle copie, et si elle a de quoi
+    /// ici. Les côtés portent les touches qui les prennent, `>` et `<`.
+    pub fn copy_menu(&self) -> Vec<(char, &'static str, bool)> {
+        let line = self.sheet().is_some_and(|sheet| sheet.line().is_some());
+        let file = self.file().is_some();
+        vec![
+            ('y', "this line", line),
+            ('>', "ours, for this block", self.side_lines(Side::Left).is_some()),
+            ('<', "theirs, for this block", self.side_lines(Side::Right).is_some()),
+            ('f', "file path", file),
+            ('n', "file name", file),
+            ('p', "full path, on the disk", file),
+        ]
+    }
+
+    /// `y` puis une touche : un côté du bloc, ou le chemin du fichier. Les
+    /// lettres du chemin sont celles de `gitlog`.
+    fn yank_what(&mut self, what: char) {
+        let path = self.file().map(|file| file.entry.path.clone());
+        let side = match what {
+            '>' => Some(Side::Left),
+            '<' => Some(Side::Right),
+            _ => None,
+        };
+        if let Some(side) = side {
+            let told = match self.side_lines(side) {
+                // Des lignes entières : `p` les rend sous le curseur.
+                Some(lines) => self.clipboard.yank_and_tell(&lines, Copied::Lines),
+                None => "No lines on that side under the cursor".to_string(),
+            };
+            return self.flash.set(told);
+        }
+        let text = match (what, path) {
+            ('f', Some(path)) => path,
+            ('n', Some(path)) => path.rsplit('/').next().unwrap_or_default().to_string(),
+            ('p', Some(path)) => {
+                let full = self.repo.root.join(path).display().to_string();
+                if cfg!(windows) { full.replace('/', "\\") } else { full }
+            }
+            _ => return,
+        };
+        let told = self.clipboard.copy_and_tell(&text);
+        self.flash.set(told);
     }
 
     /// Ce qu'il reste à régler dans le fichier, pour finir un message.

@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::kit::edit::{self, Mode};
 use crate::kit::paint::{
     ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SELECT_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
-    draw_flash, draw_help, draw_panel, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
+    MenuRow, draw_flash, draw_help, draw_panel, draw_repo_title, draw_rows, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
 use crate::ai::{Entry, Journal};
@@ -137,6 +137,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Une question ou une saisie occupent la ligne d'état : aucun message ne les recouvre.
     if app.confirm.is_none() && app.prompt.is_none() {
         draw_flash(buf, area, app.flash());
+    }
+    // `y` attend sa suite : ce qu'il sait copier ici, comme dans `gitlog`.
+    if app.keys.pending() == Some('y') && app.mode == Mode::Normal && !app.help {
+        let rows: Vec<MenuRow> = app.copy_menu().into_iter().map(|(key, text, live)| MenuRow::new(key, text, live)).collect();
+        draw_rows(buf, Rect::new(area.x, area.y + 2, area.width, area.height.saturating_sub(3)), " Copy ", " Esc to cancel ", &rows, None);
     }
     if app.help {
         draw_help(buf, area, SHORTCUTS);
@@ -946,7 +951,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("i a I A", "Insert at / after the cursor, at the line start / end"),
     ("o O  Enter", "Insert on a new line below / above; Enter: at the cursor"),
     ("dd  x", "Delete the line / the character; u undoes, Ctrl+R redoes"),
-    ("yy  p P", "Copy the line · paste it after / before"),
+    ("yy  p P", "Copy the line · paste after / before; y> y< a side, yf path"),
     ("v  V", "Select: y copies, d cuts; > < Space m act on its blocks"),
     ("", ""),
     ("", "Model"),

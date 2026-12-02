@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::kit::Tool;
 use crate::kit::paint::{
     ACCENT, CARD_BG, CHIP_BG, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SELECT_BG, SYNTAX_TONES, TONES,
-    Tones, VOID_BG, draw_find_bar, draw_flash, draw_help, draw_menu, draw_panel, draw_repo_title, find_status, mark_span,
+    Tones, VOID_BG, draw_find_bar, draw_flash, draw_help, draw_menu, draw_panel, draw_rows, MenuRow, draw_repo_title, find_status, mark_span,
     put, put_right, put_tinted, split_words, tail, thousands, width,
 };
 use crate::log::app::{App, CodeHit, DiffView, FilesState, Find, HierState, HitMap, NodeStyle, Prompt, Scope, Side};
@@ -1141,7 +1141,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("q  Esc", "Go back one level, leave a search; q quits from the graph"),
     ("", ""),
     ("", "Actions"),
-    ("y · Alt+Y", "The selection, the hash or the path · the whole message"),
+    ("y", "Copy: yy the line, ym message, yt tag, yb branch, yc hash"),
     ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
     ("b h · b f", "Branch hierarchy · pick the branches of the graph"),
     ("b t · r", "Show or hide the tags · in the hierarchy, root here"),
@@ -1152,7 +1152,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("? · Ctrl+C", "Show or hide this panel · quit"),
     ("", ""),
     ("", "Mouse"),
-    ("Click", "Open a commit or a file; the wheel scrolls it"),
+    ("Click · wheel", "Select a commit or a file, Enter opens it · scroll"),
     ("Click copy icon", "The hash of the open commit, or its whole message"),
     ("Click header", "On the folder: copy its path; on the repo: its URL"),
     ("Drag on a diff", "Select code: it is copied when the button is released"),
@@ -1173,7 +1173,7 @@ const CHANGES_SHORTCUTS: &[(&str, &str)] = &[
     ("q  Esc", "Go back one level, leave a search; q quits from the files"),
     ("", ""),
     ("", "Actions"),
-    ("y", "Copy the selection, else the path of the file"),
+    ("y", "Copy: yy the path, yn the file name, yp the full path"),
     ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
     ("z", "Wrap or cut the long lines"),
     ("R", "Refresh: read the changes again"),
@@ -1181,7 +1181,7 @@ const CHANGES_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+C", "Quit"),
     ("", ""),
     ("", "Mouse"),
-    ("Click", "Open a file"),
+    ("Click", "Select a file: Enter opens its diff"),
     ("Click header", "On the folder: copy its path; on the repo: its URL"),
     ("Wheel", "Scroll the list or the diff"),
     ("Drag on a diff", "Select code: it is copied when the button is released"),
@@ -1209,8 +1209,22 @@ const BRANCH_KEYS: &[(&str, &str)] = &[
 /// Panneaux des branches, par-dessus le graphe ou la hiérarchie : le sous-menu
 /// de `b`, puis la liste des branches à cocher.
 fn draw_branch_panels(buf: &mut Buffer, app: &mut App, area: Rect) {
-    if matches!(app.prompt, Some(Prompt::Branches)) {
-        draw_menu(buf, area, " Branches ", BRANCH_KEYS, None);
+    match &app.prompt {
+        Some(Prompt::Branches) => draw_menu(buf, area, " Branches ", BRANCH_KEYS, None),
+        // Le sous-menu de `y` vaut dans les mêmes vues, et se pose au même endroit.
+        Some(Prompt::Copy) => {
+            let rows: Vec<MenuRow> = app.copy_menu().iter().map(|line| MenuRow::new(line.key, line.text.as_str(), line.live)).collect();
+            draw_rows(buf, area, " Copy ", " Esc to cancel ", &rows, None);
+        }
+        // Plusieurs tags ou plusieurs branches : la liste, et le rang qui en prend un d'un coup.
+        Some(Prompt::CopyOne { what, names, sel }) => {
+            let room = (area.height.saturating_sub(2) as usize).max(1);
+            let top = (sel + 1).saturating_sub(room);
+            let rank = |index: usize| if index < 9 { (index + 1).to_string() } else { String::new() };
+            let rows: Vec<MenuRow> = names.iter().enumerate().skip(top).take(room).map(|(index, name)| MenuRow::new(rank(index), name.as_str(), true)).collect();
+            draw_rows(buf, area, &format!(" Copy a {what} "), " Enter copies · Esc ", &rows, Some(sel - top));
+        }
+        _ => {}
     }
     draw_picker(buf, app, area);
 }

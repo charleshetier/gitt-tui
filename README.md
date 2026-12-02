@@ -39,15 +39,30 @@ gitmerge path/to/repo
 
 Press `?` inside any of the tools for the list of shortcuts, or run it with `--help`.
 
-A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, `R` reads again from git, `q` and `Esc` go back. `V` takes lines of a diff to copy, and `Ctrl+V` pastes into a search.
+A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, and the next key says what, `R` reads again from git, `q` and `Esc` go back. `V` takes lines of a diff to copy, and `Ctrl+V` pastes into a search.
 
 `gitchange` compares the working tree and the index to HEAD, and lists the untracked files too. `Enter` opens the diff of a file, `Enter` again the whole file; `R` reads the changes again. The selection with the mouse, the search with `/` and the wrapping with `z` work as in `gitlog`; what belongs to the graph (commit search, branch commands, `H`) is not there.
 
-Two copy icons sit in the commit view: the one beside `Commit abc1234` copies the hash, the one at the end of the subject line copies the whole message — the body that the one-line subject does not show, read from git at the moment it is asked for. `Alt+Y` does the same without the mouse.
+A click selects, `Enter` opens. Clicking a commit in the graph, or a file in a list, moves the selection there and opens nothing: the next level is one `Enter` away, as it is from the keyboard. Only a detail that is already open follows the click — with the files of a commit on screen, clicking another commit shows its files — and from a diff, a click on a commit goes back to that detail.
+
+`y` copies, and like `s` and `b` it opens a small menu: the next key says what. `yy` copies what the line stands for — the hash of a commit, the path of a file, the name of a branch in the hierarchy — as `yy` copies the line in an editor.
+
+| | |
+|---|---|
+| `yy` | this line: the hash, the path, or the branch |
+| `yc` `yh` | the commit hash, whole or short |
+| `ym` `ys` | the whole message, or its subject line |
+| `ya` `yd` | the author, with the address; the date |
+| `yt` `yb` | a tag or a branch on the commit |
+| `yf` `yn` `yp` | the path of the file in the repository, its name, its full path on the disk |
+
+The menu only lists what there is to copy where you are: a commit has no file until one is selected, and `gitchange` has files and no commit. A commit with several tags, or several branches, opens a list instead of guessing: `j` `k` and `Enter` choose, and a digit takes the one of that rank at once. The whole message, the address of the author and the date are read from git at the moment they are asked for. Any other key closes the menu.
+
+Two copy icons sit in the commit view for the mouse: the one beside `Commit abc1234` copies the hash, the one at the end of the subject line copies the whole message.
 
 Drag the mouse over the code of a diff to select it: the text is copied to the clipboard when the button is released.
 
-`V` does the same without the mouse. It takes the first line of code shown, `j` and `k` grow or shrink the selection, `y` copies it and `Esc` drops it — so scroll the first line you want to the top, then take as many as you need. `y` with nothing selected keeps its usual meaning: the commit hash, the file path, or the branch name under the cursor.
+`V` does the same without the mouse. It takes the first line of code shown, `j` and `k` grow or shrink the selection, `y` copies it and `Esc` drops it — so scroll the first line you want to the top, then take as many as you need. With lines selected `y` copies them at once, as it does in visual mode; the menu is for when nothing is.
 
 Press `H` in the graph to jump to the HEAD commit, without opening it.
 
@@ -74,7 +89,7 @@ Inside a conflict, the colour comes in three shades: the whole block wears the f
 
 The result is edited as in vi, with the cursor of the terminal: a block over the character in normal mode, a bar between two characters while you type, where the next one will land. The keys are commands in normal mode; `i`, `a`, `I`, `A`, `o`, `O` or `Enter` switch to insert mode, where they are typed, and `Esc` comes back. `h` `l`, `w` `b` `e`, `0` `$` `^` move in the line, `x` deletes a character, `dd` a line, `u` undoes and `Ctrl+R` redoes, block choices included.
 
-Copying and pasting follow vi as well, and the register is shared with the system clipboard: what you copy here pastes elsewhere, and what you copied elsewhere pastes here. `yy` copies the line, `p` and `P` paste it after or before, `v` and `V` select by characters or by whole lines — the motion keys extend the selection, `y` copies it, `d` or `x` cuts it, `Esc` drops it. A paste knows what it holds: lines land between two lines, a piece of a line lands inside one. `dd` and `x` fill the register too, as they do in vi. `Ctrl+V` pastes wherever you are, insert mode and the search bar included.
+Copying and pasting follow vi as well, and the register is shared with the system clipboard: what you copy here pastes elsewhere, and what you copied elsewhere pastes here. `yy` copies the line, `y>` and `y<` copy what ours or theirs holds for the block under the cursor — the keys that take a side, after the one that copies — and `yf` `yn` `yp` the path of the file, its name, its full path, as in `gitlog`; a small menu recalls them while `y` waits. `p` and `P` paste after or before, `v` and `V` select by characters or by whole lines — the motion keys extend the selection, `y` copies it, `d` or `x` cuts it, `Esc` drops it. A paste knows what it holds: lines land between two lines, a piece of a line lands inside one. `dd` and `x` fill the register too, as they do in vi. `Ctrl+V` pastes wherever you are, insert mode and the search bar included.
 
 A selection also names blocks. With one in place, `>`, `<`, `Space` and `m` act on every block it crosses instead of the one under the cursor — *take ours in these four* is three keys, and one step to undo.
 
@@ -156,11 +171,13 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `copy-message` `select-lines` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 
 `quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning`
+
+`copy` is the key that opens the copy menu; pressed twice it still copies the line, wherever you put it. The keys inside a menu — those of `s`, `b` and `y` — do not move.
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 

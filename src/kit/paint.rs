@@ -223,28 +223,60 @@ pub fn draw_panel(buf: &mut Buffer, panel: Rect, title: &str, close: &str) {
     put_right(buf, left + 2, bottom, right.saturating_sub(1), close, base.fg(DIM));
 }
 
+/// Une ligne d'un sous-menu : sa touche, ce qu'elle fait, et si elle mène
+/// quelque part ici.
+pub struct MenuRow {
+    pub key: String,
+    pub text: String,
+    pub live: bool,
+}
+
+impl MenuRow {
+    pub fn new(key: impl Into<String>, text: impl Into<String>, live: bool) -> MenuRow {
+        MenuRow { key: key.into(), text: text.into(), live }
+    }
+}
+
 /// Sous-menu d'une touche à deux temps, posé en bas à gauche : celui de la
 /// recherche, au-dessus du champ de saisie, ou celui des branches. Après un `+`
 /// ou un `-`, seule la ligne qui peut encore suivre reste en évidence.
 pub fn draw_menu(buf: &mut Buffer, area: Rect, title: &str, entries: &[(&str, &str)], sign: Option<char>) {
-    let key_w = 2;
-    let text_w = entries.iter().map(|(_, text)| width(text)).max().unwrap_or(0);
-    let w = (key_w + 2 + text_w + 6).min(area.width);
-    let h = (entries.len() as u16 + 2).min(area.height);
+    let rows: Vec<MenuRow> = entries.iter().map(|(keys, text)| MenuRow::new(*keys, *text, sign.is_none_or(|sign| keys.starts_with(sign)))).collect();
+    draw_rows(buf, area, title, " Esc to cancel ", &rows, None);
+}
+
+/// Le même sous-menu, quand ses lignes dépendent de ce qu'on regarde : une
+/// ligne qui ne mène nulle part reste à sa place, en retrait. `current` est la
+/// ligne où l'on se trouve, dans une liste où l'on choisit.
+pub fn draw_rows(buf: &mut Buffer, area: Rect, title: &str, close: &str, rows: &[MenuRow], current: Option<usize>) {
+    let key_w = rows.iter().map(|row| width(&row.key)).max().unwrap_or(0).max(2);
+    let text_w = rows.iter().map(|row| width(&row.text)).max().unwrap_or(0);
+    let w = (key_w + 2 + text_w + 6).max(width(title) + width(close) + 4).min(area.width);
+    let h = (rows.len() as u16 + 2).min(area.height);
+    if w < 4 || h < 3 {
+        return;
+    }
     let panel = Rect::new(area.x + 1.min(area.width - w), area.bottom() - h, w, h);
-    draw_panel(buf, panel, title, " Esc to cancel ");
+    draw_panel(buf, panel, title, close);
     let base = Style::new().bg(PANEL_BG);
     let (x0, right) = (panel.x + 3, panel.right() - 1);
-    for (i, (keys, text)) in entries.iter().enumerate().take(h.saturating_sub(2) as usize) {
+    for (i, row) in rows.iter().enumerate().take(h.saturating_sub(2) as usize) {
         let y = panel.y + 1 + i as u16;
-        let reachable = sign.is_none_or(|sign| keys.starts_with(sign));
-        let (key_style, text_style) = if reachable {
-            (base.fg(ACCENT).add_modifier(Modifier::BOLD), base)
-        } else {
-            (base.fg(DIM), base.fg(DIM))
+        let base = match current == Some(i) {
+            true => {
+                buf.set_style(Rect::new(panel.x + 1, y, w - 2, 1), base.bg(SEL_BG));
+                // Un repère en plus du fond : il se voit aussi sans couleurs.
+                put(buf, panel.x + 1, y, right, "▌", base.bg(SEL_BG).fg(ACCENT));
+                base.bg(SEL_BG)
+            }
+            false => base,
         };
-        put(buf, x0, y, right, keys, key_style);
-        put(buf, x0 + key_w + 2, y, right, text, text_style);
+        let (key_style, text_style) = match row.live {
+            true => (base.fg(ACCENT).add_modifier(Modifier::BOLD), base),
+            false => (base.fg(DIM), base.fg(DIM)),
+        };
+        put(buf, x0, y, right, &row.key, key_style);
+        put(buf, x0 + key_w + 2, y, right, &row.text, text_style);
     }
 }
 

@@ -56,6 +56,16 @@ fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
+/// Frappe des touches, comme au clavier : chaque caractère de `keys` en est une.
+fn press(app: &mut App, keys: &str) {
+    for c in keys.chars() {
+        let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+        if let Some(action) = keys::on_key(app, KeyEvent::new(code, KeyModifiers::NONE)) {
+            app.apply(action);
+        }
+    }
+}
+
 fn screen(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| ui::draw(frame, app)).unwrap();
@@ -182,9 +192,36 @@ fn navigation_and_levels_by_index() {
     app.apply(Action::GoLevel(1));
     assert_eq!(app.depth(), 1);
 
-    // Un clic sur un autre commit ouvre son volet au niveau 2.
+    // Un clic choisit un commit sans l'ouvrir : Entrée ouvre.
     app.apply(Action::ClickCommit(3));
+    assert_eq!((app.selected, app.depth()), (3, 1));
+    app.apply(Action::ClickCommit(99));
+    assert_eq!(app.selected, 3, "sous la dernière ligne, il n'y a rien à choisir");
+    app.apply(Action::Open);
     assert_eq!((app.selected, app.depth()), (3, 2));
+    wait(&mut app, "fichiers", |app| {
+        app.pane.as_ref().is_some_and(|p| matches!(p.files, FilesState::Ready(_)))
+    });
+    // Le détail ouvert suit le clic, sans Entrée.
+    app.apply(Action::ClickCommit(1));
+    assert_eq!((app.selected, app.depth()), (1, 2));
+    assert_eq!(app.pane.as_ref().map(|pane| pane.oid), Some(app.store.oid(1)));
+    wait(&mut app, "fichiers", |app| {
+        app.pane.as_ref().is_some_and(|p| matches!(p.files, FilesState::Ready(_)))
+    });
+    // Un clic sur un fichier le choisit, et le diff attend Entrée.
+    app.apply(Action::ClickFile(0));
+    assert_eq!(app.depth(), 2);
+    app.apply(Action::ClickFile(99));
+    assert_eq!(app.pane.as_ref().map(|pane| pane.file_sel), Some(0), "hors de la liste, rien ne bouge");
+    app.apply(Action::Open);
+    assert_eq!(app.depth(), 3);
+    // Depuis un diff, un clic sur un commit ramène à son détail : même le sien.
+    app.apply(Action::ClickCommit(1));
+    assert_eq!((app.selected, app.depth()), (1, 2));
+    app.apply(Action::Open);
+    app.apply(Action::ClickCommit(2));
+    assert_eq!((app.selected, app.depth()), (2, 2));
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -333,8 +370,8 @@ fn copy_step_and_help_shortcuts() {
     app.apply(Action::ToggleHelp);
     let help = screen(&mut app, 110, 30);
     println!("{help}");
-    assert!(help.contains("Keyboard shortcuts") && help.contains("The selection, the hash or the path"));
-    assert!(help.contains("╰") && help.contains("the wheel scrolls it"));
+    assert!(help.contains("Keyboard shortcuts") && help.contains("Copy: yy the line, ym message"));
+    assert!(help.contains("╰") && help.contains("Enter opens it · scroll"));
     app.apply(Action::Move(1));
     app.apply(Action::Back { quit: true });
     assert!(!app.help && !app.should_quit);
@@ -1778,13 +1815,17 @@ fn branch_hierarchy_view() {
     // Aucun commit dans cette vue.
     assert!(!view.contains("Brouillon") && !view.contains("Merge de feature"));
 
-    // y copie le nom de la branche sous le curseur, et non le hash du commit.
+    // `yy` copie le nom de la branche sous le curseur, et non le hash du commit.
     app.apply(Action::Move(1));
     assert_eq!(app.copy_target().as_deref(), Some("feature"));
-    app.apply(Action::CopySelected);
-    // Sans presse-papier dans l'environnement de test, le message le dit ;
-    // c'est bien la copie qui a été tentée.
-    assert!(app.flash().is_some_and(|said| said.contains("feature") || said == "Clipboard unavailable"));
+    press(&mut app, "y");
+    let menu = screen(&mut app, 100, 16);
+    assert!(menu.contains("this line: the branch") && menu.contains("commit hash"), "{menu}");
+    press(&mut app, "y");
+    assert_eq!(app.clipboard.taken().as_deref(), Some("feature"));
+    // Le reste du menu parle du commit que la branche désigne.
+    press(&mut app, "ys");
+    assert_eq!(app.clipboard.taken().as_deref(), Some("Travail sur la branche"));
     app.apply(Action::Bottom);
     assert_eq!(app.copy_target().as_deref(), Some("wip-suite"));
 
@@ -1907,14 +1948,191 @@ fn the_button_copies_the_whole_commit_message() {
     let action = keys::on_mouse(&app, click).expect("le clic porte");
     assert!(matches!(action, Action::CopyMessage), "le clic doit copier le message");
     app.apply(action);
-    // `Alt+Y` fait la même chose sans la souris, et `y` seul garde le sien.
-    let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
-    assert!(matches!(keys::on_key(&app, alt_y), Some(Action::CopyMessage)));
-    let plain_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
-    assert!(matches!(keys::on_key(&app, plain_y), Some(Action::CopySelected)));
     // Le message entier, sans le saut de ligne final que git ajoute.
     assert_eq!(app.clipboard.taken(), Some(message.to_string()));
     assert!(app.flash().is_some_and(|said| said.contains("Copied 4 lines")), "{:?}", app.flash());
+    // `y` `m` fait la même chose sans la souris ; une touche tenue avec Alt
+    // n'est pas la touche seule.
+    press(&mut app, "yh");
+    assert_ne!(app.clipboard.taken(), Some(message.to_string()));
+    press(&mut app, "ym");
+    assert_eq!(app.clipboard.taken(), Some(message.to_string()));
+    let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+    assert!(keys::on_key(&app, alt_y).is_none());
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `y` ouvre le sous-menu de copie, comme `s` celui de la recherche : la
+/// touche suivante dit quoi copier, et `yy` copie ce que la ligne désigne.
+#[test]
+fn y_opens_the_copy_menu() {
+    use crate::log::app::Prompt;
+    let dir = make_repo("copy-menu");
+    // Le dernier commit porte un tag, le premier en porte trois, avec une branche.
+    git(&dir, &["tag", "v1.0"]);
+    let first = String::from_utf8(Command::new("git").current_dir(&dir).args(["rev-list", "--max-parents=0", "HEAD"]).output().unwrap().stdout).unwrap();
+    let first = first.trim().to_string();
+    git(&dir, &["tag", "stable", &first]);
+    git(&dir, &["tag", "v0.1.1", &first]);
+    git(&dir, &["branch", "old", &first]);
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    let copied = |app: &App| app.clipboard.taken().unwrap_or_default();
+    let head = app.store.oid(0).to_hex();
+
+    // Le menu dit ce qu'il y a à copier ici, et ce que la ligne porte.
+    press(&mut app, "y");
+    assert!(matches!(app.prompt, Some(Prompt::Copy)));
+    let menu = screen(&mut app, 100, 18);
+    for part in ["─ Copy ─", "y   this line: the hash", "m   message, whole", "t   tag · v1.0 ", "b   branch · main ", "Esc to cancel"] {
+        assert!(menu.contains(part), "« {part} » manque : {menu}");
+    }
+    assert!(!menu.contains("file path"), "pas de fichier au niveau du graphe : {menu}");
+    // `yy` : le hash, comme `y` le copiait.
+    press(&mut app, "y");
+    assert!(app.prompt.is_none());
+    assert_eq!(copied(&app), head);
+
+    press(&mut app, "yc");
+    assert_eq!(copied(&app), head);
+    press(&mut app, "yh");
+    assert_eq!(copied(&app), head[..7]);
+    press(&mut app, "ys");
+    assert_eq!(copied(&app), "Merge de feature");
+    press(&mut app, "ya");
+    assert_eq!(copied(&app), "Alice <alice@example.com>");
+    press(&mut app, "yd");
+    let date = copied(&app);
+    assert!(date.len() == 25 && date.as_bytes()[4] == b'-' && date.as_bytes()[13] == b':', "{date:?}");
+    // Un seul tag : il part tout de suite.
+    press(&mut app, "yt");
+    assert_eq!(copied(&app), "v1.0");
+
+    // Toute autre touche referme le menu sans rien copier, ni rien faire d'autre.
+    press(&mut app, "yz");
+    assert!(app.prompt.is_none() && !app.wrap);
+    assert_eq!(copied(&app), "v1.0");
+    press(&mut app, "y");
+    app.apply(Action::PromptCancel);
+    assert!(app.prompt.is_none());
+    // Coller n'a rien à faire dans un menu.
+    press(&mut app, "y");
+    app.apply(Action::PromptPaste);
+    assert!(matches!(app.prompt, Some(Prompt::Copy)));
+    app.apply(Action::PromptCancel);
+
+    // Plusieurs tags : une liste, où l'on choisit avec j k et Entrée, ou par le rang.
+    app.apply(Action::Bottom);
+    press(&mut app, "yt");
+    assert!(matches!(&app.prompt, Some(Prompt::CopyOne { names, .. }) if names.len() == 3), "trois tags sur le premier commit");
+    let list = screen(&mut app, 100, 18);
+    for part in ["─ Copy a tag ─", "▌ 1   stable", "2   v0.1.0", "3   v0.1.1", "Enter copies"] {
+        assert!(list.contains(part), "« {part} » manque : {list}");
+    }
+    press(&mut app, "jjjk");
+    assert!(screen(&mut app, 100, 18).contains("▌ 2   v0.1.0"));
+    press(&mut app, "\n");
+    assert_eq!(copied(&app), "v0.1.0");
+    press(&mut app, "yt3");
+    assert_eq!(copied(&app), "v0.1.1");
+    // Un rang qui n'existe pas laisse la liste ouverte ; Échap la referme.
+    press(&mut app, "yt7");
+    assert!(matches!(app.prompt, Some(Prompt::CopyOne { .. })));
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    assert!(matches!(keys::on_key(&app, down), Some(Action::Move(1))), "les flèches parcourent la liste");
+    app.apply(Action::PromptCancel);
+    assert!(app.prompt.is_none());
+    assert_eq!(copied(&app), "v0.1.1");
+    press(&mut app, "yb");
+    assert_eq!(copied(&app), "old");
+
+    // Un commit sans tag le dit, et sa ligne reste dans le menu, en retrait.
+    app.apply(Action::Move(-1));
+    press(&mut app, "y");
+    assert!(screen(&mut app, 100, 18).contains("t   tag · none"));
+    press(&mut app, "t");
+    assert_eq!(app.flash(), Some("No tag on this commit"));
+
+    // Sur un fichier, `yy` est son chemin, et le menu gagne ses lignes.
+    app.apply(Action::Top);
+    app.apply(Action::Move(1));
+    app.apply(Action::Open);
+    wait(&mut app, "fichiers", |app| app.pane.as_ref().is_some_and(|pane| matches!(pane.files, FilesState::Ready(_))));
+    press(&mut app, "y");
+    let menu = screen(&mut app, 100, 18);
+    for part in ["this line: the path", "f   file path", "n   file name", "p   full path, on the disk", "commit hash"] {
+        assert!(menu.contains(part), "« {part} » manque : {menu}");
+    }
+    press(&mut app, "y");
+    assert_eq!(copied(&app), "c.txt");
+    press(&mut app, "yp");
+    assert_eq!(std::path::PathBuf::from(copied(&app)), Repo::open(&dir).unwrap().root.join("c.txt"));
+    press(&mut app, "yc");
+    assert_eq!(copied(&app), app.store.oid(1).to_hex(), "le commit ouvert, pas celui du haut");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un clic choisit, `Entrée` ouvre : dans le graphe, dans la liste des
+/// fichiers, et dans `gitchange`. Les clics passent par la carte des zones.
+#[test]
+fn a_click_selects_and_enter_opens() {
+    let dir = make_repo("click");
+    let click = |app: &mut App, column: u16, row: u16| {
+        let event = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE };
+        let action = keys::on_mouse(app, event).expect("le clic porte");
+        app.apply(action);
+    };
+    let files_ready = |app: &App| app.pane.as_ref().is_some_and(|pane| matches!(pane.files, FilesState::Ready(_)));
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    screen(&mut app, 100, 12);
+
+    // Le troisième commit du graphe : choisi, pas ouvert.
+    let graph = app.hit.graph;
+    click(&mut app, graph.x + 12, graph.y + 2);
+    assert_eq!((app.selected, app.depth()), (2, 1));
+    press(&mut app, "\n");
+    assert_eq!(app.depth(), 2);
+    wait(&mut app, "fichiers", files_ready);
+    screen(&mut app, 100, 12);
+
+    // Le second fichier de la liste : choisi, et le diff attend Entrée.
+    let files = app.hit.files;
+    click(&mut app, files.x + 4, files.y + 1);
+    assert_eq!((app.pane.as_ref().map(|pane| pane.file_sel), app.depth()), (Some(1), 2));
+    assert_eq!(app.copy_target().as_deref(), Some("b.txt"));
+    press(&mut app, "\n");
+    assert_eq!(app.depth(), 3);
+
+    // Le détail ouvert suit un clic dans le graphe, et le diff se referme.
+    screen(&mut app, 100, 12);
+    let graph = app.hit.graph;
+    click(&mut app, graph.x + 2, graph.y + 1);
+    assert_eq!((app.selected, app.depth()), (1, 2));
+    assert_eq!(app.pane.as_ref().map(|pane| pane.oid), Some(app.store.oid(1)));
+    drop(app);
+
+    // `gitchange` : la liste des fichiers est son premier niveau.
+    std::fs::write(dir.join("a.txt"), "un\ndeux modifié\n").unwrap();
+    std::fs::write(dir.join("c.txt"), "principal, retouché\n").unwrap();
+    let mut app = App::open(Repo::open(&dir).unwrap(), true, Tool::Changes).unwrap();
+    wait(&mut app, "fichiers", files_ready);
+    screen(&mut app, 100, 12);
+    let (files, depth) = (app.hit.files, app.depth());
+    click(&mut app, files.x + 4, files.y + 1);
+    assert_eq!((app.pane.as_ref().map(|pane| pane.file_sel), app.depth()), (Some(1), depth));
+    // Son menu de copie ne parle que du fichier.
+    press(&mut app, "y");
+    let menu = screen(&mut app, 100, 12);
+    assert!(menu.contains("this line: the path") && menu.contains("file name") && !menu.contains("commit hash"), "{menu}");
+    press(&mut app, "n");
+    assert_eq!(app.clipboard.taken().as_deref(), Some("c.txt"));
+    press(&mut app, "\n");
+    assert_eq!(app.depth(), depth + 1);
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

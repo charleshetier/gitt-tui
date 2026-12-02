@@ -64,6 +64,9 @@ pub enum Edit {
     DeleteLine,
     /// `yy` : copie la ligne, entière.
     YankLine,
+    /// `y` puis une autre touche : ce que l'outil sait nommer autour de la
+    /// ligne — un chemin, un côté du bloc. L'éditeur n'en connaît que la touche.
+    YankWhat(char),
     /// `p` et `P` : colle après, ou avant.
     Paste {
         before: bool,
@@ -125,14 +128,16 @@ impl Keys {
                 _ => Read::Pass,
             },
             Mode::Normal => {
-                // Les commandes à deux temps : la seconde touche doit répéter la
-                // première, toute autre suite annule.
+                // Les commandes à deux temps : la seconde touche répète la
+                // première pour la ligne. Après `y`, une autre touche nomme ce
+                // qu'on copie ; après `d`, toute autre suite annule.
                 if let Some(waited) = self.pending.take() {
                     let done = key.code == KeyCode::Char(waited) && !ctrl;
-                    return match (done, waited) {
-                        (true, 'd') => Read::Edit(Edit::DeleteLine),
-                        (true, _) => Read::Edit(Edit::YankLine),
-                        (false, _) => Read::Wait,
+                    return match (done, waited, key.code) {
+                        (true, 'd', _) => Read::Edit(Edit::DeleteLine),
+                        (true, ..) => Read::Edit(Edit::YankLine),
+                        (false, 'y', KeyCode::Char(what)) if !ctrl && !alt => Read::Edit(Edit::YankWhat(what)),
+                        (false, ..) => Read::Wait,
                     };
                 }
                 let KeyCode::Char(c) = key.code else { return Read::Pass };
@@ -308,6 +313,24 @@ mod tests {
         // Une autre touche annule, sans rien faire d'elle-même.
         keys.read(Mode::Normal, key(KeyCode::Char('d')));
         assert_eq!(keys.read(Mode::Normal, key(KeyCode::Char('i'))), Read::Wait);
+        assert_eq!(keys.pending(), None);
+    }
+
+    #[test]
+    fn y_waits_for_what_to_copy() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.read(Mode::Normal, key(KeyCode::Char('y'))), Read::Wait);
+        assert_eq!(keys.pending(), Some('y'));
+        assert_eq!(keys.read(Mode::Normal, key(KeyCode::Char('y'))), Read::Edit(Edit::YankLine));
+        // Une autre touche nomme ce qu'on copie : à l'outil de dire ce que c'est.
+        keys.read(Mode::Normal, key(KeyCode::Char('y')));
+        assert_eq!(keys.read(Mode::Normal, key(KeyCode::Char('<'))), Read::Edit(Edit::YankWhat('<')));
+        assert_eq!(keys.pending(), None);
+        // Échap, ou une touche tenue avec Alt, annule.
+        keys.read(Mode::Normal, key(KeyCode::Char('y')));
+        assert_eq!(keys.read(Mode::Normal, key(KeyCode::Esc)), Read::Wait);
+        keys.read(Mode::Normal, key(KeyCode::Char('y')));
+        assert_eq!(keys.read(Mode::Normal, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT)), Read::Wait);
         assert_eq!(keys.pending(), None);
     }
 

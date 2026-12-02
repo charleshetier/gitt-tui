@@ -8,6 +8,7 @@
 
 pub mod brief;
 pub mod client;
+pub mod stream;
 pub mod tools;
 
 #[cfg(test)]
@@ -19,7 +20,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::ai::brief::Conflict;
-use crate::ai::client::{Call, Model, Said, Turn};
+use crate::ai::client::{Call, Cancel, Model, Said, Stop, Turn};
+use crate::ai::stream::Piece;
 
 /// Allers-retours accordés au modèle avant qu'on renonce, pour un bloc ; et
 /// le plafond, quel que soit leur nombre.
@@ -72,10 +74,53 @@ impl Proposal {
     }
 }
 
+/// Une ligne du journal d'une demande : ce que le modèle s'est dit, ce qu'il a
+/// fait, ce que cela a coûté, et pourquoi cela s'est arrêté. C'est de quoi ne
+/// plus attendre à l'aveugle, et comprendre une demande qui tourne court.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// Un aller-retour commence.
+    Round(usize),
+    /// Ce que le modèle se dit, à mesure qu'il le pense.
+    Thinking(String),
+    /// Ce qu'il dit tout haut.
+    Said(String),
+    /// Un outil appelé, et ce qu'il a rendu, en bref.
+    Tool { what: String, got: String },
+    /// Une proposition rangée — ou renvoyée, et pourquoi.
+    Proposed(String),
+    /// Ce que nous lui avons répondu pour le relancer.
+    Nudged(String),
+    /// Ce que l'aller-retour a coûté, et comment il s'est fini.
+    Spent { input: u64, output: u64, stop: String },
+    /// La fin de la demande, et sa raison.
+    Ended(String),
+}
+
+/// Le journal d'une demande, qui lui survit : on le relit après coup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Journal {
+    pub model: String,
+    pub entries: Vec<Entry>,
+}
+
+impl Journal {
+    /// Ajoute une ligne. Ce qui se pense et ce qui se dit arrive par morceaux,
+    /// qui se recollent.
+    pub fn push(&mut self, entry: Entry) {
+        match (self.entries.last_mut(), entry) {
+            (Some(Entry::Thinking(text)), Entry::Thinking(more)) | (Some(Entry::Said(text)), Entry::Said(more)) => text.push_str(&more),
+            (_, entry) => self.entries.push(entry),
+        }
+    }
+}
+
 /// Ce que le fil de travail a à dire.
-enum Step {
-    /// Un outil vient d'être appelé : de quoi montrer ce qui se passe.
+pub(crate) enum Step {
+    /// Ce que le modèle est en train de faire, en deux mots, pour la ligne d'état.
     Doing(String),
+    /// Une ligne de plus au journal.
+    Log(Entry),
     Done(Result<Vec<Proposal>, String>),
 }
 
@@ -89,6 +134,10 @@ pub struct Ask {
     pub blocks: usize,
     /// Ce qu'il est en train de faire.
     pub doing: String,
+    /// Tout ce qui s'est passé depuis le début, à lire pendant ou après.
+    pub journal: Journal,
+    /// De quoi arrêter l'appel en cours quand on y renonce.
+    cancel: Cancel,
     pub since: Instant,
     /// Ce qui a été affiché en dernier : la seconde, et ce qu'il faisait.
     beat: u64,
@@ -103,10 +152,28 @@ impl Ask {
         let (to, from) = mpsc::channel();
         let doing = "reading the conflict".to_string();
         let blocks = conflict.blocks.len();
-        let ask = Ask { model: model.label(), blocks, shown: doing.clone(), doing, since: Instant::now(), beat: 0, from };
+        let journal = Journal { model: model.label(), entries: Vec::new() };
+        let cancel = Cancel::default();
+        let ask = Ask {
+            model: model.label(),
+            blocks,
+            shown: doing.clone(),
+            doing,
+            journal,
+            cancel: cancel.clone(),
+            since: Instant::now(),
+            beat: 0,
+            from,
+        };
         let say = to.clone();
         std::thread::spawn(move || {
-            let answer = work(&model, &conflict, note.as_deref(), &say);
+            let answer = work(&model, &conflict, note.as_deref(), &say, &cancel);
+            // La fin se lit dans le journal, qu'elle soit bonne ou non.
+            let _ = say.send(Step::Log(Entry::Ended(match &answer {
+                Ok(made) if made.len() == conflict.blocks.len() => format!("{} proposed", count(made.len(), "block")),
+                Ok(made) => format!("{} of {} proposed", made.len(), count(conflict.blocks.len(), "block")),
+                Err(why) => why.clone(),
+            })));
             // L'écran a pu renoncer : son absence n'est pas une erreur.
             let _ = to.send(Step::Done(answer));
         });
@@ -119,6 +186,7 @@ impl Ask {
         loop {
             match self.from.try_recv() {
                 Ok(Step::Doing(what)) => self.doing = what,
+                Ok(Step::Log(entry)) => self.journal.push(entry),
                 Ok(Step::Done(answer)) => return Some(answer),
                 Err(mpsc::TryRecvError::Empty) => return None,
                 // Le fil est mort sans rien dire : ce n'est pas normal, mais ce
@@ -143,11 +211,28 @@ impl Ask {
             model: "lmstudio/petit".to_string(),
             blocks: 1,
             doing: "reading the conflict".to_string(),
+            journal: Journal { model: "lmstudio/petit".to_string(), entries: Vec::new() },
+            cancel: Cancel::default(),
             shown: String::new(),
             since: Instant::now(),
             beat: 0,
             from,
         }
+    }
+
+    /// Une demande dont le test tient l'autre bout : il y dit ce que le
+    /// modèle aurait dit.
+    #[cfg(test)]
+    pub(crate) fn fed() -> (Ask, Sender<Step>) {
+        let (to, from) = mpsc::channel();
+        let mut ask = Ask::waiting();
+        ask.from = from;
+        (ask, to)
+    }
+
+    /// Le journal, quand la demande est finie : il lui survit.
+    pub fn into_journal(mut self) -> Journal {
+        std::mem::take(&mut self.journal)
     }
 
     /// Image du sablier, qui tourne tant que le modèle travaille.
@@ -167,15 +252,56 @@ impl Ask {
     }
 }
 
+/// Laisser tomber une demande l'arrête : le processus qui porte l'appel est
+/// tué, et le serveur cesse d'écrire pour personne.
+impl Drop for Ask {
+    fn drop(&mut self) {
+        self.cancel.stop();
+    }
+}
+
+/// « 1 block », « 3 blocks ».
+fn count(number: usize, what: &str) -> String {
+    match number {
+        1 => format!("1 {what}"),
+        _ => format!("{number} {what}s"),
+    }
+}
+
 /// La conversation, du dossier aux propositions.
-fn work(model: &Model, conflict: &Conflict, note: Option<&str>, say: &Sender<Step>) -> Result<Vec<Proposal>, String> {
+fn work(model: &Model, conflict: &Conflict, note: Option<&str>, say: &Sender<Step>, cancel: &Cancel) -> Result<Vec<Proposal>, String> {
     let offers = tools::offers();
     let system = brief::system();
     let mut talk = Talk::new(conflict, model, note);
     // Chaque bloc de plus donne droit à deux allers-retours de plus.
     let rounds = (ROUNDS + 2 * conflict.blocks.len().saturating_sub(1)).min(MAX_ROUNDS);
-    for _ in 0..rounds {
-        let said = client::send(model, &system, &talk.turns, &offers)?;
+    for round in 1..=rounds {
+        let _ = say.send(Step::Log(Entry::Round(round)));
+        let _ = say.send(Step::Doing("waiting for the model".to_string()));
+        // Ce qu'il pense et ce qu'il écrit part au journal à mesure, et la
+        // ligne d'état dit lequel des deux il fait.
+        let mut state = "";
+        let mut hear = |piece: Piece| {
+            let (now, entry) = match piece {
+                Piece::Thinking(text) => ("thinking", Entry::Thinking(text.to_string())),
+                Piece::Text(text) => ("answering", Entry::Said(text.to_string())),
+            };
+            if state != now {
+                state = now;
+                let _ = say.send(Step::Doing(now.to_string()));
+            }
+            let _ = say.send(Step::Log(entry));
+        };
+        let said = client::send(model, &system, &talk.turns, &offers, cancel, &mut hear)?;
+        let _ = say.send(Step::Log(Entry::Spent { input: said.usage.input, output: said.usage.output, stop: said.stop.told().to_string() }));
+        // Coupé par la limite de jetons avant d'avoir rien demandé : le
+        // relancer referait le même chemin vers le même mur.
+        if said.stop == Stop::Length && said.calls.is_empty() {
+            return match talk.found.iter().any(Option::is_some) {
+                true => Ok(talk.proposals()),
+                false => Err(cut_short(&said)),
+            };
+        }
         if talk.hear(said, say)? {
             return Ok(talk.proposals());
         }
@@ -185,6 +311,20 @@ fn work(model: &Model, conflict: &Conflict, note: Option<&str>, say: &Sender<Ste
         true => Ok(talk.proposals()),
         false => Err(format!("the model kept looking after {rounds} rounds, without proposing anything")),
     }
+}
+
+/// Pourquoi une réponse coupée par la limite de jetons n'a rien donné, et quoi
+/// y faire : c'est le cas d'un modèle qui pense plus long que ce qu'on lui laisse.
+fn cut_short(said: &Said) -> String {
+    let spent = match said.usage.output {
+        0 => String::new(),
+        output => format!(" after {output} tokens"),
+    };
+    let on = match said.text.trim().is_empty() && !said.thinking.is_empty() {
+        true => ", all of them spent thinking",
+        false => "",
+    };
+    format!("the answer was cut at the token limit{spent}{on}: raise limit.output, or make the model think less")
 }
 
 /// Un échange en cours avec le modèle : ce qui s'est dit, ce qu'il a regardé,
@@ -210,7 +350,7 @@ impl<'a> Talk<'a> {
     /// Prend une réponse du modèle : fait ce qu'il demande, range ce qu'il
     /// propose. Vrai quand l'échange est fini.
     fn hear(&mut self, said: Said, say: &Sender<Step>) -> Result<bool, String> {
-        let Said { text, calls } = said;
+        let Said { text, calls, thinking, .. } = said;
         // Rien à faire : on le lui redemande une fois, puis on s'en tient à ce
         // qu'on a — et s'il n'y a rien, on renonce.
         if calls.is_empty() {
@@ -222,22 +362,30 @@ impl<'a> Talk<'a> {
                 };
             }
             self.nudged = true;
-            self.turns.push(Turn::Model { text, calls: Vec::new() });
-            self.turns.push(Turn::Ask(match self.found.len() {
+            self.turns.push(Turn::Model { text, calls: Vec::new(), thinking });
+            let nudge = match self.found.len() {
                 1 => "Call propose with the lines that resolve the block.".to_string(),
                 _ => format!("Call propose for each block still to resolve: {}.", self.left()),
-            }));
+            };
+            let _ = say.send(Step::Log(Entry::Nudged(nudge.clone())));
+            self.turns.push(Turn::Ask(nudge));
             return Ok(false);
         }
-        self.turns.push(Turn::Model { text, calls: calls.clone() });
+        self.turns.push(Turn::Model { text, calls: calls.clone(), thinking });
         for call in &calls {
             let answer = match call.name == tools::PROPOSE {
-                true => self.keep(call),
+                true => {
+                    let (answer, noted) = self.keep(call);
+                    let _ = say.send(Step::Log(Entry::Proposed(noted)));
+                    answer
+                }
                 false => {
                     let what = doing(call);
                     let _ = say.send(Step::Doing(what.clone()));
-                    self.looked.push(what);
-                    tools::run(&self.conflict.root, &call.name, &call.args)
+                    self.looked.push(what.clone());
+                    let answer = tools::run(&self.conflict.root, &call.name, &call.args);
+                    let _ = say.send(Step::Log(Entry::Tool { what, got: gist(&answer) }));
+                    answer
                 }
             };
             self.turns.push(Turn::Result { id: call.id.clone(), text: answer });
@@ -245,25 +393,31 @@ impl<'a> Talk<'a> {
         Ok(self.found.iter().all(Option::is_some))
     }
 
-    /// Range une proposition à la place de son bloc, et dit au modèle ce qu'il
-    /// reste. Une proposition mal faite lui revient en clair : il se reprend.
-    fn keep(&mut self, call: &Call) -> String {
+    /// Range une proposition à la place de son bloc. Rend ce qu'on en dit au
+    /// modèle — ce qu'il reste, ou ce qui cloche, pour qu'il se reprenne — et
+    /// ce qu'on en note au journal.
+    fn keep(&mut self, call: &Call) -> (String, String) {
         let total = self.found.len();
         // Sans numéro, c'est le premier bloc qui attend encore.
         let at = match call.args.get("block").and_then(Value::as_u64) {
             Some(number) if (1..=total as u64).contains(&number) => number as usize - 1,
-            Some(number) => return format!("there is no block {number}: the blocks are numbered 1 to {total}"),
+            Some(number) => {
+                let why = format!("there is no block {number}: the blocks are numbered 1 to {total}");
+                return (why.clone(), format!("sent back: {why}"));
+            }
             None => self.found.iter().position(Option::is_none).unwrap_or(0),
         };
         match proposal(call, self.model, self.looked.clone()) {
-            Err(why) => why,
+            Err(why) => (why.clone(), format!("sent back: {why}")),
             Ok(mut made) => {
                 made.block = at;
+                let noted = format!("block {}: {} proposed", at + 1, count(made.lines.len(), "line"));
                 self.found[at] = Some(made);
-                match self.found.iter().all(Option::is_some) {
+                let answer = match self.found.iter().all(Option::is_some) {
                     true => "Noted. Every block has its proposal.".to_string(),
                     false => format!("Noted. Still to resolve: {}.", self.left()),
-                }
+                };
+                (answer, noted)
             }
         }
     }
@@ -278,6 +432,16 @@ impl<'a> Talk<'a> {
     /// Les propositions obtenues, dans l'ordre des blocs.
     fn proposals(self) -> Vec<Proposal> {
         self.found.into_iter().flatten().collect()
+    }
+}
+
+/// Ce qu'un outil a rendu, en une ligne : son début, et ce qu'il reste.
+fn gist(answer: &str) -> String {
+    let mut lines = answer.lines();
+    let first: String = lines.next().unwrap_or_default().chars().take(90).collect();
+    match lines.count() {
+        0 => first,
+        more => format!("{first}  (+{})", count(more, "line")),
     }
 }
 

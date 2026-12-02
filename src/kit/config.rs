@@ -194,7 +194,8 @@ impl Config {
                             let name = model.get("name").and_then(Value::as_str).unwrap_or(id);
                             let options = model.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
                             let output = model.pointer("/limit/output").and_then(Value::as_u64);
-                            Model { id: id.clone(), name: name.to_string(), options, output }
+                            let interleaved = model.pointer("/interleaved/field").and_then(Value::as_str).map(str::to_string);
+                            Model { id: id.clone(), name: name.to_string(), options, output, interleaved }
                         })
                         .collect()
                 })
@@ -425,6 +426,9 @@ pub struct Model {
     pub options: Map<String, Value>,
     /// `models.<id>.limit.output` : jetons accordés à la réponse.
     pub output: Option<u64>,
+    /// `models.<id>.interleaved.field` : le champ où ce modèle attend de
+    /// retrouver son raisonnement des tours passés, s'il le relit.
+    pub interleaved: Option<String>,
 }
 
 /// Les fournisseurs déclarés, et celui qui sert par défaut.

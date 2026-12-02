@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::ai::brief::{Block, Conflict};
-use crate::ai::client::{self, Model, Offer, Said, Turn, Wire};
+use crate::ai::client::{self, Model, Offer, Said, Stop, Turn, Usage, Wire};
+use crate::ai::stream::{Piece, Reader};
 use crate::kit::config::{Provider, Secret};
 
 fn model(wire: Wire) -> Model {
@@ -23,6 +24,7 @@ fn model(wire: Wire) -> Model {
         options: Map::new(),
         headers: Vec::new(),
         output: None,
+        interleaved: None,
     }
 }
 
@@ -63,6 +65,7 @@ fn what_an_openai_provider_receives() {
         Turn::Model {
             text: "je regarde".to_string(),
             calls: vec![Call { id: "c1".to_string(), name: "grep".to_string(), args: json!({ "pattern": "beta" }) }],
+            thinking: "où est beta ?".to_string(),
         },
         Turn::Result { id: "c1".to_string(), text: "deux.txt:1".to_string() },
     ];
@@ -104,7 +107,7 @@ fn what_an_anthropic_provider_receives() {
     let calls = |id: &str, name: &str| Call { id: id.to_string(), name: name.to_string(), args: json!({}) };
     let turns = vec![
         Turn::Ask("le conflit".to_string()),
-        Turn::Model { text: String::new(), calls: vec![calls("a", "grep"), calls("b", "git_log")] },
+        Turn::Model { text: String::new(), calls: vec![calls("a", "grep"), calls("b", "git_log")], thinking: String::new() },
         Turn::Result { id: "a".to_string(), text: "rien".to_string() },
         Turn::Result { id: "b".to_string(), text: "un commit".to_string() },
     ];
@@ -313,7 +316,7 @@ fn what_the_model_is_doing() {
 fn a_said_without_a_call() {
     let said = Said::default();
     assert!(said.calls.is_empty() && said.text.is_empty());
-    let turns = vec![Turn::Model { text: "je ne sais pas".to_string(), calls: Vec::new() }];
+    let turns = vec![Turn::Model { text: "je ne sais pas".to_string(), calls: Vec::new(), thinking: String::new() }];
     let body = client::openai_body(&model(Wire::OpenAi), "m", &turns, &[]);
     assert_eq!(body["messages"][1]["tool_calls"].as_array().unwrap().len(), 0);
     let body = client::anthropic_body(&model(Wire::Anthropic), "m", &turns, &[]);
@@ -476,7 +479,7 @@ fn a_talk_about_several_blocks() {
     let model = model(Wire::OpenAi);
     let (say, heard) = std::sync::mpsc::channel();
     let call = |id: &str, name: &str, args: Value| Call { id: id.to_string(), name: name.to_string(), args };
-    let said = |calls: Vec<Call>| Said { text: String::new(), calls };
+    let said = |calls: Vec<Call>| Said { calls, ..Said::default() };
     let last = |talk: &Talk| match talk.turns.last() {
         Some(Turn::Result { text, .. }) | Some(Turn::Ask(text)) => text.clone(),
         other => panic!("un résultat était attendu, pas {other:?}"),
@@ -504,7 +507,7 @@ fn a_talk_about_several_blocks() {
     assert!(last(&talk).starts_with("propose was called without lines"));
 
     // S'il s'arrête de parler, on lui rappelle ce qui manque — une fois.
-    assert_eq!(talk.hear(Said { text: "voilà".to_string(), calls: Vec::new() }, &say), Ok(false));
+    assert_eq!(talk.hear(Said { text: "voilà".to_string(), ..Said::default() }, &say), Ok(false));
     assert_eq!(last(&talk), "Call propose for each block still to resolve: block 2.");
 
     // Sans numéro, la proposition va au premier bloc qui attend : le dernier ici.
@@ -532,7 +535,7 @@ fn a_talk_that_stops_halfway() {
     };
     let model = model(Wire::OpenAi);
     let (say, _heard) = std::sync::mpsc::channel();
-    let silent = || Said { text: "je ne sais pas".to_string(), calls: Vec::new() };
+    let silent = || Said { text: "je ne sais pas".to_string(), ..Said::default() };
 
     let mut talk = Talk::new(&conflict, &model, None);
     assert_eq!(talk.hear(silent(), &say), Ok(false));
@@ -540,8 +543,215 @@ fn a_talk_that_stops_halfway() {
 
     let mut talk = Talk::new(&conflict, &model, None);
     let one = Call { id: "p".to_string(), name: tools::PROPOSE.to_string(), args: json!({ "block": 2, "lines": ["x"], "why": "" }) };
-    assert_eq!(talk.hear(Said { text: String::new(), calls: vec![one] }, &say), Ok(false));
+    assert_eq!(talk.hear(Said { calls: vec![one], ..Said::default() }, &say), Ok(false));
     assert_eq!(talk.hear(silent(), &say), Ok(false));
     assert_eq!(talk.hear(silent(), &say), Ok(true), "ce qui est fait reste bon à prendre");
     assert_eq!(talk.proposals().len(), 1);
+}
+
+/// Lit des lignes de flux, et rend la réponse avec ce qui a été entendu.
+fn read(wire: Wire, lines: &[&str]) -> (Result<Said, String>, Vec<String>) {
+    let mut reader = Reader::new(wire);
+    let mut heard = Vec::new();
+    let mut hear = |piece: Piece| match piece {
+        Piece::Thinking(text) => heard.push(format!("thinks:{text}")),
+        Piece::Text(text) => heard.push(format!("says:{text}")),
+    };
+    for line in lines {
+        if let Err(why) = reader.line(line, &mut hear) {
+            return (Err(why), heard);
+        }
+    }
+    (reader.finish(), heard)
+}
+
+/// Le flux d'un serveur compatible OpenAI : le raisonnement et le texte
+/// s'entendent à mesure, les arguments d'un outil se recollent, et la fin dit
+/// pourquoi il s'arrête et ce que cela a coûté.
+#[test]
+fn an_openai_stream_is_heard_as_it_comes() {
+    let (said, heard) = read(
+        Wire::OpenAi,
+        &[
+            r#"data: {"choices":[{"delta":{"role":"assistant","reasoning":"Les deux "}}]}"#,
+            "",
+            r#"data: {"choices":[{"delta":{"reasoning_content":"côtés…"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Voici."}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"grep","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"grep","arguments":"{\"pat"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tern\":\"beta\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"git_log","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":812,"completion_tokens":64}}"#,
+            "data: [DONE]",
+        ],
+    );
+    let said = said.expect("une réponse");
+    assert_eq!(heard, ["thinks:Les deux ", "thinks:côtés…", "says:Voici."]);
+    assert_eq!((said.thinking.as_str(), said.text.as_str()), ("Les deux côtés…", "Voici."));
+    // Le nom répété par certains serveurs ne se double pas, et un outil sans
+    // argument en a quand même : aucun.
+    assert_eq!(said.calls.len(), 2);
+    assert_eq!((said.calls[0].id.as_str(), said.calls[0].name.as_str(), &said.calls[0].args), ("c1", "grep", &json!({ "pattern": "beta" })));
+    assert_eq!((said.calls[1].name.as_str(), &said.calls[1].args), ("git_log", &json!({})));
+    assert_eq!(said.stop, Stop::Tools);
+    assert_eq!(said.usage, Usage { input: 812, output: 64 });
+}
+
+/// Coupé par la limite de jetons au milieu d'un appel d'outil : les arguments
+/// ne se lisent plus, l'appel est perdu, et la raison le dit.
+#[test]
+fn a_stream_cut_at_the_token_limit() {
+    let (said, _) = read(
+        Wire::OpenAi,
+        &[
+            r#"data: {"choices":[{"delta":{"reasoning":"Je pèse, je pèse…"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"propose","arguments":"{\"lines\":[\"un"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        ],
+    );
+    let said = said.expect("une réponse");
+    assert_eq!(said.stop, Stop::Length);
+    assert!(said.calls.is_empty(), "un appel à moitié écrit ne s'exécute pas");
+    assert_eq!(said.stop.told(), "cut at the token limit");
+}
+
+/// Le flux d'Anthropic : des blocs numérotés tous genres confondus, et la
+/// raison de l'arrêt dans un événement à part.
+#[test]
+fn an_anthropic_stream_is_heard_as_it_comes() {
+    let (said, heard) = read(
+        Wire::Anthropic,
+        &[
+            "event: message_start",
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":900}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Voyons."}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Je regarde."}}"#,
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"un.txt\"}"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":41}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ],
+    );
+    let said = said.expect("une réponse");
+    assert_eq!(heard, ["thinks:Voyons.", "says:Je regarde."]);
+    assert_eq!((said.calls[0].id.as_str(), said.calls[0].name.as_str(), &said.calls[0].args), ("t1", "read_file", &json!({ "path": "un.txt" })));
+    assert_eq!((said.stop.clone(), said.usage), (Stop::Tools, Usage { input: 900, output: 41 }));
+    // Une erreur en cours de flux arrête tout, avec ce que le fournisseur en dit.
+    let (failed, _) = read(Wire::Anthropic, &[r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#]);
+    assert_eq!(failed.err(), Some("Overloaded".to_string()));
+}
+
+/// Un serveur qui ignore le flux répond d'un bloc, et une erreur arrive en JSON
+/// nu : la même lecture prend les deux.
+#[test]
+fn a_whole_answer_is_read_too() {
+    let (said, heard) = read(
+        Wire::OpenAi,
+        &[
+            "{",
+            r#"  "choices": [{ "finish_reason": "length", "message": { "content": "", "reasoning": "trop long" } }],"#,
+            r#"  "usage": { "prompt_tokens": 10, "completion_tokens": 4096 }"#,
+            "}",
+        ],
+    );
+    let said = said.expect("une réponse");
+    assert!(heard.is_empty(), "rien ne s'entend avant la fin");
+    assert_eq!((said.thinking.as_str(), said.stop.clone(), said.usage.output), ("trop long", Stop::Length, 4096));
+
+    let (failed, _) = read(Wire::OpenAi, &[r#"{"error":{"message":"This model's maximum context length is 130000 tokens."}}"#]);
+    assert_eq!(failed.err(), Some("This model's maximum context length is 130000 tokens.".to_string()));
+    let (failed, _) = read(Wire::OpenAi, &["<html>502 Bad Gateway</html>"]);
+    assert_eq!(failed.err(), Some("the answer is not JSON: <html>502 Bad Gateway</html>".to_string()));
+    // Rien du tout : à l'appelant de dire pourquoi.
+    assert_eq!(read(Wire::OpenAi, &[]).0.err(), Some(String::new()));
+    // Les raisons d'Anthropic, dans les mêmes mots.
+    assert_eq!(Stop::of(Wire::Anthropic, Some("max_tokens")), Stop::Length);
+    assert_eq!(Stop::of(Wire::Anthropic, Some("refusal")), Stop::Other("refusal".to_string()));
+    assert_eq!(Stop::of(Wire::OpenAi, None), Stop::Unknown);
+}
+
+/// La réponse se demande en flux ; qui le refuse dans sa configuration n'en
+/// garde pas les options, et le modèle qui relit son raisonnement le retrouve
+/// dans le champ que sa configuration nomme.
+#[test]
+fn the_request_asks_for_a_stream() {
+    let mut model = model(Wire::OpenAi);
+    let turns = vec![Turn::Model { text: String::new(), calls: Vec::new(), thinking: "ce que je me disais".to_string() }];
+    let body = client::openai_body(&model, "m", &turns, &[]);
+    assert_eq!((&body["stream"], &body["stream_options"]["include_usage"]), (&json!(true), &json!(true)));
+    assert!(body["messages"][1].get("reasoning").is_none(), "sans champ nommé, le raisonnement ne repart pas");
+    assert_eq!(client::anthropic_body(&model, "m", &[], &[])["stream"], true);
+
+    model.interleaved = Some("reasoning".to_string());
+    model.options.insert("stream".to_string(), json!(false));
+    let body = client::openai_body(&model, "m", &turns, &[]);
+    assert_eq!(body["stream"], false);
+    assert!(body.get("stream_options").is_none(), "un serveur les refuse hors flux");
+    assert_eq!(body["messages"][1]["reasoning"], "ce que je me disais");
+}
+
+/// Le journal recolle ce qui arrive par morceaux, et l'échange y note ses
+/// outils, ses propositions et ses relances.
+#[test]
+fn the_journal_of_a_request() {
+    let mut journal = Journal::default();
+    for entry in [
+        Entry::Round(1),
+        Entry::Thinking("Les ".to_string()),
+        Entry::Thinking("deux côtés".to_string()),
+        Entry::Said("Voi".to_string()),
+        Entry::Said("ci.".to_string()),
+        Entry::Thinking("Encore.".to_string()),
+    ] {
+        journal.push(entry);
+    }
+    assert_eq!(
+        journal.entries,
+        [Entry::Round(1), Entry::Thinking("Les deux côtés".to_string()), Entry::Said("Voici.".to_string()), Entry::Thinking("Encore.".to_string())]
+    );
+
+    let dir = repo("journal");
+    let conflict = Conflict {
+        root: dir.clone(),
+        repo: "x".to_string(),
+        path: "un.txt".to_string(),
+        operation: "merge".to_string(),
+        ours: "main".to_string(),
+        theirs: "feature".to_string(),
+        blocks: vec![Block::default()],
+    };
+    let model = model(Wire::OpenAi);
+    let (say, heard) = std::sync::mpsc::channel();
+    let call = |name: &str, args: Value| Call { id: name.to_string(), name: name.to_string(), args };
+    let mut talk = Talk::new(&conflict, &model, None);
+    let calls = vec![call("grep", json!({ "pattern": "beta" })), call(tools::PROPOSE, json!({ "why": "sans lignes" }))];
+    assert_eq!(talk.hear(Said { calls, thinking: "où est beta ?".to_string(), ..Said::default() }, &say), Ok(false));
+    assert_eq!(talk.hear(Said::default(), &say), Ok(false));
+    assert_eq!(talk.hear(Said { calls: vec![call(tools::PROPOSE, json!({ "lines": ["a", "b"] }))], ..Said::default() }, &say), Ok(true));
+    let logged: Vec<Entry> = heard.try_iter().filter_map(|step| if let Step::Log(entry) = step { Some(entry) } else { None }).collect();
+    assert_eq!(logged[0], Entry::Tool { what: "grep beta".to_string(), got: "deux.txt:1:beta vit ici maintenant  (+1 line)".to_string() });
+    assert!(matches!(&logged[1], Entry::Proposed(text) if text.starts_with("sent back: propose was called without lines")));
+    assert_eq!(logged[2], Entry::Nudged("Call propose with the lines that resolve the block.".to_string()));
+    assert_eq!(logged[3], Entry::Proposed("block 1: 2 lines proposed".to_string()));
+    // Ce qu'il s'était dit repart avec le tour, pour le modèle qui le relit.
+    assert!(matches!(&talk.turns[1], Turn::Model { thinking, .. } if thinking == "où est beta ?"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Coupée par la limite de jetons, une réponse dit ce qu'elle a coûté, à quoi,
+/// et quoi changer.
+#[test]
+fn a_cut_answer_says_what_to_change() {
+    let thinking = Said { thinking: "long".to_string(), stop: Stop::Length, usage: Usage { input: 812, output: 32768 }, ..Said::default() };
+    assert_eq!(
+        cut_short(&thinking),
+        "the answer was cut at the token limit after 32768 tokens, all of them spent thinking: raise limit.output, or make the model think less"
+    );
+    // Un serveur qui ne compte pas, et un modèle qui écrivait déjà.
+    let writing = Said { text: "Voici".to_string(), thinking: "court".to_string(), stop: Stop::Length, ..Said::default() };
+    assert_eq!(cut_short(&writing), "the answer was cut at the token limit: raise limit.output, or make the model think less");
 }

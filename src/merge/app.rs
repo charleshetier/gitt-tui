@@ -5,7 +5,7 @@ use anyhow::Result;
 use ratatui::layout::{Position, Rect};
 
 use crate::ai::brief::{self, Block, Conflict};
-use crate::ai::{Ask, Proposal};
+use crate::ai::{self, Ask, Journal, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
 use crate::kit::git::Repo;
@@ -325,6 +325,11 @@ pub enum Action {
     /// ceux de la sélection ; `Alt+Maj+M`, tous ceux du fichier. `Alt+N` fait de
     /// même après une consigne.
     Propose { note: bool, all: bool },
+    /// `Alt+R` : ouvrir ou refermer le journal du modèle — ce qu'il se dit, ce
+    /// qu'il fait, ce qui l'a arrêté.
+    Trace,
+    /// Dans le journal : remonter de tant de lignes, ou redescendre.
+    TraceScroll(isize),
     /// `n` / `N` pendant l'examen de plusieurs propositions : passer à une autre.
     Judge(isize),
     /// `Alt+Entrée` : garder toutes les propositions encore à juger.
@@ -350,6 +355,13 @@ pub struct Pending {
     /// bouger depuis.
     pub file: usize,
     pub segs: Vec<usize>,
+}
+
+/// Le journal du modèle, ouvert à l'écran : où on en est de sa lecture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// Lignes remontées depuis la fin. À zéro, on suit ce qui s'écrit.
+    pub back: usize,
 }
 
 /// Blocs qu'une seule demande peut porter. Au-delà, l'attente s'allonge et le
@@ -484,6 +496,10 @@ pub struct App {
     pub pick: Option<Pick>,
     /// La consigne en cours de saisie vaut pour tous les conflits du fichier.
     note_all: bool,
+    /// Le journal de la dernière demande finie, à relire après coup ; et sa
+    /// lecture à l'écran, ou celle de la demande en cours.
+    pub journal: Option<Journal>,
+    pub trace: Option<Trace>,
     /// Demande au modèle en cours, et proposition à l'examen.
     pub pending: Option<Pending>,
     pub review: Option<Review>,
@@ -518,6 +534,8 @@ impl App {
             asking: Asking::Find,
             pick: None,
             note_all: false,
+            journal: None,
+            trace: None,
             pending: None,
             review: None,
             before_find: None,
@@ -549,9 +567,15 @@ impl App {
             match pending.ask.poll() {
                 Some(answer) => {
                     let Some(pending) = self.pending.take() else { return dirty };
+                    let Pending { ask, file, segs } = pending;
+                    // Le journal survit à la demande : c'est après un échec
+                    // qu'on a le plus besoin de le lire.
+                    self.journal = Some(ask.into_journal());
                     match answer {
-                        Ok(proposals) => self.open_review(pending.file, &pending.segs, proposals),
-                        Err(why) => self.flash.set(trim(&why)),
+                        Ok(proposals) => self.open_review(file, &segs, proposals),
+                        // Le raccourci d'abord : sur un écran étroit, c'est la fin
+                        // du message qui se perd.
+                        Err(why) => self.flash.set(format!("The model stopped · Alt+R tells more · {}", trim(&why))),
                     }
                     dirty = true;
                 }
@@ -709,6 +733,16 @@ impl App {
                 true => self.open_note(all),
                 false => self.propose(all, None),
             },
+            Action::Trace => match (self.trace.take(), self.shown_journal().is_some()) {
+                (Some(_), _) => {}
+                (None, true) => self.trace = Some(Trace::default()),
+                (None, false) => self.flash.set("No request to the model yet: Alt+M asks one"),
+            },
+            Action::TraceScroll(delta) => {
+                if let Some(trace) = &mut self.trace {
+                    trace.back = trace.back.saturating_add_signed(delta);
+                }
+            }
             Action::Judge(delta) => self.judge(delta),
             Action::AcceptAll => self.accept_all(),
             Action::Accept => self.accept(),
@@ -1306,6 +1340,15 @@ impl App {
         sheet.keep_column();
     }
 
+    /// Le journal à montrer : celui de la demande en cours, sinon celui de la
+    /// dernière. Vrai quand il s'écrit encore.
+    pub fn shown_journal(&self) -> Option<(&Journal, bool)> {
+        match &self.pending {
+            Some(pending) => Some((&pending.ask.journal, true)),
+            None => self.journal.as_ref().map(|journal| (journal, false)),
+        }
+    }
+
     /// `Alt+N` : une consigne de plus pour le modèle, avant de demander.
     fn open_note(&mut self, all: bool) {
         self.leave_insert();
@@ -1398,6 +1441,14 @@ impl App {
     #[cfg(test)]
     pub(crate) fn waiting_on(&mut self, seg: usize) {
         self.pending = Some(Pending { ask: Ask::waiting(), file: self.current, segs: vec![seg] });
+    }
+
+    /// Comme `waiting_on`, mais le test tient l'autre bout de la demande.
+    #[cfg(test)]
+    pub(crate) fn fed_on(&mut self, seg: usize) -> std::sync::mpsc::Sender<ai::Step> {
+        let (ask, to) = Ask::fed();
+        self.pending = Some(Pending { ask, file: self.current, segs: vec![seg] });
+        to
     }
 
     /// Les propositions arrivent : elles entrent dans le résultat, et attendent
@@ -1517,6 +1568,10 @@ impl App {
     fn refuse(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.flash.set(format!("Gave up asking {}", pending.ask.model));
+            // Ce qu'il avait fait jusque-là reste lisible.
+            let mut journal = pending.ask.into_journal();
+            journal.push(ai::Entry::Ended("given up".to_string()));
+            self.journal = Some(journal);
             return;
         }
         self.decide(Verdict::Refused);

@@ -95,6 +95,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("propose-all", "alt+M"),
     ("propose-with-a-note", "alt+n"),
     ("propose-all-with-a-note", "alt+N"),
+    ("reasoning", "alt+r"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -118,6 +119,20 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             KeyCode::Esc => Action::PromptCancel,
             _ => return None,
         });
+    }
+    // Le journal du modèle est ouvert : il retient les touches, comme l'aide.
+    if app.trace.is_some() {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Trace),
+            KeyCode::Char('r' | 'R') if alt => Some(Action::Trace),
+            KeyCode::Char('j') | KeyCode::Down => Some(Action::TraceScroll(-1)),
+            KeyCode::Char('k') | KeyCode::Up => Some(Action::TraceScroll(1)),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::TraceScroll(-12)),
+            KeyCode::PageUp => Some(Action::TraceScroll(12)),
+            KeyCode::Char('g') => Some(Action::TraceScroll(isize::MAX)),
+            KeyCode::Char('G') => Some(Action::TraceScroll(isize::MIN)),
+            _ => None,
+        };
     }
     // Une proposition est à l'examen : ces touches lui répondent, les autres
     // continuent de servir — on doit pouvoir lire le code avant de décider. En
@@ -201,6 +216,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         match letter.to_ascii_lowercase() {
             'm' => return Some(Action::Propose { note: false, all }),
             'n' => return Some(Action::Propose { note: true, all }),
+            'r' => return Some(Action::Trace),
             _ => {}
         }
     }

@@ -7,15 +7,24 @@
 //! serveurs compatibles parlent (LM Studio, Ollama, vLLM, OpenRouter…), et
 //! celui d'Anthropic.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
+use crate::ai::stream::{Piece, Reader};
 use crate::kit::config::{Provider, Secret, config};
 
-/// Temps accordé à un appel, en secondes.
-const TIMEOUT: u32 = 120;
+/// Secondes accordées pour joindre le serveur.
+const CONNECT: u32 = 20;
+
+/// Secondes de silence au bout desquelles un appel est tenu pour mort. Il n'y a
+/// pas de durée limite à une réponse : un modèle qui réfléchit prend le temps
+/// qu'il lui faut, et tant que des morceaux arrivent il travaille. Le délai est
+/// large pour le serveur qui répond d'un bloc et ne dit rien d'ici là.
+const STALL: u32 = 300;
 
 /// Dialecte de l'API du fournisseur.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +52,8 @@ pub struct Model {
     pub headers: Vec<(String, String)>,
     /// Jetons accordés à la réponse.
     pub output: Option<u64>,
+    /// Champ où ce modèle attend de retrouver son raisonnement des tours passés.
+    pub interleaved: Option<String>,
 }
 
 impl Model {
@@ -81,6 +92,7 @@ impl Model {
             options: declared.map(|model| model.options.clone()).unwrap_or_default(),
             headers: provider.headers.clone(),
             output: declared.and_then(|model| model.output),
+            interleaved: declared.and_then(|model| model.interleaved.clone()),
         })
     }
 
@@ -103,17 +115,102 @@ pub struct Call {
 pub enum Turn {
     /// Ce que nous demandons.
     Ask(String),
-    /// Ce que le modèle a répondu : son texte, et les outils qu'il appelle.
-    Model { text: String, calls: Vec<Call> },
+    /// Ce que le modèle a répondu : son texte, les outils qu'il appelle, et ce
+    /// qu'il s'était dit avant — rendu au tour suivant au modèle qui le relit.
+    Model { text: String, calls: Vec<Call>, thinking: String },
     /// Ce qu'un outil a rendu.
     Result { id: String, text: String },
 }
 
-/// La réponse du modèle : ce qu'il dit, et ce qu'il veut appeler.
+/// La réponse du modèle : ce qu'il dit, ce qu'il veut appeler, et de quoi
+/// comprendre un tour qui tourne court — ce qu'il s'est dit, pourquoi il s'est
+/// arrêté, ce que cela a coûté.
 #[derive(Clone, Debug, Default)]
 pub struct Said {
     pub text: String,
     pub calls: Vec<Call>,
+    pub thinking: String,
+    pub stop: Stop,
+    pub usage: Usage,
+}
+
+/// Pourquoi le modèle s'est arrêté d'écrire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stop {
+    /// Il avait fini.
+    End,
+    /// Il attend le résultat de ses outils.
+    Tools,
+    /// La limite de jetons l'a coupé : ce qu'il écrivait est perdu.
+    Length,
+    /// Autre chose, dit par le fournisseur : un refus, un filtre.
+    Other(String),
+    /// Le fournisseur n'a rien dit.
+    #[default]
+    Unknown,
+}
+
+impl Stop {
+    /// La raison d'un fournisseur, dans nos mots.
+    pub fn of(wire: Wire, reason: Option<&str>) -> Stop {
+        match (wire, reason) {
+            (_, None) => Stop::Unknown,
+            (Wire::OpenAi, Some("stop")) | (Wire::Anthropic, Some("end_turn" | "stop_sequence")) => Stop::End,
+            (Wire::OpenAi, Some("tool_calls" | "function_call")) | (Wire::Anthropic, Some("tool_use")) => Stop::Tools,
+            (Wire::OpenAi, Some("length")) | (Wire::Anthropic, Some("max_tokens")) => Stop::Length,
+            (_, Some(other)) => Stop::Other(other.to_string()),
+        }
+    }
+
+    /// Ce qui s'en dit dans le journal.
+    pub fn told(&self) -> &str {
+        match self {
+            Stop::End => "finished",
+            Stop::Tools => "waits for its tools",
+            Stop::Length => "cut at the token limit",
+            Stop::Other(reason) => reason,
+            Stop::Unknown => "no reason given",
+        }
+    }
+}
+
+/// Jetons d'un aller-retour : ce qu'on a envoyé, ce qu'il a écrit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    pub(super) fn openai(usage: &Value) -> Usage {
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Usage { input: count("prompt_tokens"), output: count("completion_tokens") }
+    }
+}
+
+/// De quoi interrompre un appel en cours : le processus qui le porte, partagé
+/// avec qui peut y renoncer. Sans cela renoncer ne ferait que cesser d'écouter,
+/// et le serveur continuerait d'écrire pour personne.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    child: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Cancel {
+    /// Arrête l'appel en cours, et tous ceux qui suivraient.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock()
+            && let Some(child) = child.as_mut()
+        {
+            let _ = child.kill();
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
 }
 
 /// Un outil offert au modèle : son nom, à quoi il sert, et ses paramètres en
@@ -124,59 +221,46 @@ pub struct Offer {
     pub params: Value,
 }
 
-/// Demande une réponse au modèle. L'erreur est un message à montrer tel quel.
-pub fn send(model: &Model, system: &str, turns: &[Turn], offers: &[Offer]) -> Result<Said, String> {
+/// Demande une réponse au modèle, et rend à mesure ce qu'il produit. L'erreur
+/// est un message à montrer tel quel.
+pub fn send(model: &Model, system: &str, turns: &[Turn], offers: &[Offer], cancel: &Cancel, hear: &mut dyn FnMut(Piece)) -> Result<Said, String> {
     let key = model.key.read().map_err(|why| format!("the API key is missing: {why}"))?;
     let body = match model.wire {
         Wire::OpenAi => openai_body(model, system, turns, offers),
         Wire::Anthropic => anthropic_body(model, system, turns, offers),
     };
-    let answer = post(&model.url, &key, model.wire, &model.headers, &body)?;
-    let value: Value = serde_json::from_str(&answer).map_err(|_| short("the answer is not JSON", &answer))?;
-    // Une erreur du fournisseur arrive en JSON : on montre ce qu'il en dit.
-    if let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
-        return Err(message.to_string());
-    }
-    match model.wire {
-        Wire::OpenAi => openai_said(&value),
-        Wire::Anthropic => anthropic_said(&value),
-    }
-    .ok_or_else(|| short("the answer has no message", &answer))
-}
-
-/// Un début de texte, pour une erreur lisible.
-fn short(what: &str, text: &str) -> String {
-    let start: String = text.trim().chars().take(140).collect();
-    match start.is_empty() {
-        true => what.to_string(),
-        false => format!("{what}: {start}"),
-    }
+    post(model, &key, &body, cancel, hear)
 }
 
 /// L'appel lui-même. Les options passent par l'entrée de `curl` : la clé n'est
-/// donc jamais dans la ligne de commande, où tout le système la lirait.
-fn post(url: &str, key: &str, wire: Wire, headers: &[(String, String)], body: &Value) -> Result<String, String> {
+/// donc jamais dans la ligne de commande, où tout le système la lirait. La
+/// réponse se lit ligne à ligne, à mesure qu'elle arrive.
+fn post(model: &Model, key: &str, body: &Value, cancel: &Cancel, hear: &mut dyn FnMut(Piece)) -> Result<Said, String> {
     let mut options = String::new();
     let mut option = |name: &str, value: &str| {
         let value = value.replace('\\', "\\\\").replace('"', "\\\"");
         options.push_str(&format!("{name} = \"{value}\"\n"));
     };
-    option("url", url);
+    option("url", &model.url);
     option("header", "content-type: application/json");
-    for (name, value) in headers {
+    for (name, value) in &model.headers {
         option("header", &format!("{name}: {value}"));
     }
-    match wire {
+    match model.wire {
         Wire::OpenAi => option("header", &format!("authorization: Bearer {key}")),
         Wire::Anthropic => {
             option("header", &format!("x-api-key: {key}"));
             option("header", "anthropic-version: 2023-06-01");
         }
     }
-    options.push_str(&format!("max-time = {TIMEOUT}\nsilent\nshow-error\n"));
+    // Pas de durée limite, mais un silence trop long vaut une panne.
+    options.push_str(&format!("connect-timeout = {CONNECT}\nspeed-limit = 1\nspeed-time = {STALL}\nno-buffer\nsilent\nshow-error\n"));
     // Le corps par l'entrée aussi : une ligne de commande a une taille limitée.
     options.push_str(&format!("data-binary = \"{}\"\n", escape(&body.to_string())));
 
+    if cancel.stopped() {
+        return Err("given up".to_string());
+    }
     let mut child = Command::new("curl")
         .args(["--config", "-"])
         .stdin(Stdio::piped())
@@ -185,15 +269,55 @@ fn post(url: &str, key: &str, wire: Wire, headers: &[(String, String)], body: &V
         .spawn()
         .map_err(|why| format!("curl is needed to reach the model, and could not be run: {why}"))?;
     child.stdin.take().expect("l'entrée de curl").write_all(options.as_bytes()).map_err(|why| why.to_string())?;
-    let done = child.wait_with_output().map_err(|why| why.to_string())?;
-    let out = String::from_utf8_lossy(&done.stdout).to_string();
-    if done.status.success() && !out.trim().is_empty() {
-        return Ok(out);
+    let out = child.stdout.take().expect("la sortie de curl");
+    let mut errors = child.stderr.take().expect("les erreurs de curl");
+    // Le processus se partage : qui renonce peut l'arrêter pendant qu'on lit.
+    *cancel.child.lock().map_err(|_| "the call could not be started".to_string())? = Some(child);
+
+    let mut reader = Reader::new(model.wire);
+    let mut lines = BufReader::new(out);
+    let mut line = Vec::new();
+    let mut failed = None;
+    loop {
+        line.clear();
+        match lines.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Err(why) = reader.line(&String::from_utf8_lossy(&line), hear) {
+                    failed = Some(why);
+                    break;
+                }
+            }
+        }
     }
-    let said = String::from_utf8_lossy(&done.stderr).trim().to_string();
-    Err(match said.is_empty() {
-        true => format!("{url} said nothing"),
-        false => said,
+    // La lecture est finie, ou l'erreur est dite : le processus n'a plus à vivre.
+    let child = cancel.child.lock().ok().and_then(|mut child| child.take());
+    let status = child.and_then(|mut child| {
+        if failed.is_some() {
+            let _ = child.kill();
+        }
+        child.wait().ok()
+    });
+    if cancel.stopped() {
+        return Err("given up".to_string());
+    }
+    if let Some(why) = failed {
+        return Err(why);
+    }
+    let mut told = String::new();
+    let _ = errors.read_to_string(&mut told);
+    let told = told.trim().trim_start_matches("curl: ").to_string();
+    match status.and_then(|status| status.code()) {
+        Some(0) => {}
+        // Ce que `curl` dit de ses pannes, en clair pour les plus courantes.
+        Some(28) => return Err(format!("the server went silent: nothing for {STALL} seconds, or no connection after {CONNECT}")),
+        Some(6 | 7) => return Err(format!("the server could not be reached: {told}")),
+        _ if !told.is_empty() => return Err(told),
+        _ => return Err(format!("the call to {} failed", model.url)),
+    }
+    reader.finish().map_err(|why| match why.is_empty() {
+        true => format!("{} said nothing", model.url),
+        false => why,
     })
 }
 
@@ -223,6 +347,13 @@ pub(super) fn with_options(mut body: Value, model: &Model) -> Value {
             body[key] = value.clone();
         }
     }
+    // Qui refuse le flux dans sa configuration ne peut pas en garder les
+    // options : un serveur les rejette quand la réponse vient d'un bloc.
+    if body["stream"] != json!(true)
+        && let Some(body) = body.as_object_mut()
+    {
+        body.remove("stream_options");
+    }
     body
 }
 
@@ -231,15 +362,23 @@ pub(super) fn openai_body(model: &Model, system: &str, turns: &[Turn], offers: &
     for turn in turns {
         messages.push(match turn {
             Turn::Ask(text) => json!({ "role": "user", "content": text }),
-            Turn::Model { text, calls } => json!({
-                "role": "assistant",
-                "content": text,
-                "tool_calls": calls.iter().map(|call| json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": { "name": call.name, "arguments": call.args.to_string() },
-                })).collect::<Vec<_>>(),
-            }),
+            Turn::Model { text, calls, thinking } => {
+                let mut message = json!({
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": calls.iter().map(|call| json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": { "name": call.name, "arguments": call.args.to_string() },
+                    })).collect::<Vec<_>>(),
+                });
+                // Le modèle qui relit son raisonnement le retrouve dans le
+                // champ que sa configuration nomme.
+                if let Some(field) = model.interleaved.as_deref().filter(|_| !thinking.is_empty()) {
+                    message[field] = json!(thinking);
+                }
+                message
+            }
             Turn::Result { id, text } => json!({ "role": "tool", "tool_call_id": id, "content": text }),
         });
     }
@@ -247,12 +386,26 @@ pub(super) fn openai_body(model: &Model, system: &str, turns: &[Turn], offers: &
         .iter()
         .map(|offer| json!({ "type": "function", "function": { "name": offer.name, "description": offer.about, "parameters": offer.params } }))
         .collect();
-    with_options(json!({ "model": model.name, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0 }), model)
+    with_options(
+        json!({
+            "model": model.name,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        }),
+        model,
+    )
 }
 
 pub(super) fn openai_said(value: &Value) -> Option<Said> {
     let message = value.pointer("/choices/0/message")?;
     let text = message.get("content").and_then(Value::as_str).unwrap_or_default().to_string();
+    let thinking = ["reasoning_content", "reasoning"].iter().find_map(|key| message.get(key).and_then(Value::as_str)).unwrap_or_default().to_string();
+    let stop = Stop::of(Wire::OpenAi, value.pointer("/choices/0/finish_reason").and_then(Value::as_str));
+    let usage = value.get("usage").map(Usage::openai).unwrap_or_default();
     let calls = message
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -273,7 +426,7 @@ pub(super) fn openai_said(value: &Value) -> Option<Said> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(Said { text, calls })
+    Some(Said { text, calls, thinking, stop, usage })
 }
 
 pub(super) fn anthropic_body(model: &Model, system: &str, turns: &[Turn], offers: &[Offer]) -> Value {
@@ -281,7 +434,7 @@ pub(super) fn anthropic_body(model: &Model, system: &str, turns: &[Turn], offers
     for turn in turns {
         match turn {
             Turn::Ask(text) => messages.push(json!({ "role": "user", "content": [{ "type": "text", "text": text }] })),
-            Turn::Model { text, calls } => {
+            Turn::Model { text, calls, .. } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {
                     content.push(json!({ "type": "text", "text": text }));
@@ -306,15 +459,24 @@ pub(super) fn anthropic_body(model: &Model, system: &str, turns: &[Turn], offers
         .map(|offer| json!({ "name": offer.name, "description": offer.about, "input_schema": offer.params }))
         .collect();
     let room = model.output.unwrap_or(8192);
-    with_options(json!({ "model": model.name, "max_tokens": room, "system": system, "messages": messages, "tools": tools, "temperature": 0 }), model)
+    with_options(
+        json!({ "model": model.name, "max_tokens": room, "system": system, "messages": messages, "tools": tools, "temperature": 0, "stream": true }),
+        model,
+    )
 }
 
 pub(super) fn anthropic_said(value: &Value) -> Option<Said> {
     let content = value.get("content")?.as_array()?;
-    let mut said = Said::default();
+    let count = |key: &str| value.pointer(&format!("/usage/{key}")).and_then(Value::as_u64).unwrap_or(0);
+    let mut said = Said {
+        stop: Stop::of(Wire::Anthropic, value.get("stop_reason").and_then(Value::as_str)),
+        usage: Usage { input: count("input_tokens"), output: count("output_tokens") },
+        ..Said::default()
+    };
     for part in content {
         match part.get("type").and_then(Value::as_str) {
             Some("text") => said.text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default()),
+            Some("thinking") => said.thinking.push_str(part.get("thinking").and_then(Value::as_str).unwrap_or_default()),
             Some("tool_use") => {
                 let name = part.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                 let id = part.get("id").and_then(Value::as_str).unwrap_or(&name).to_string();

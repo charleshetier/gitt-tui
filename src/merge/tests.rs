@@ -1058,3 +1058,131 @@ fn a_selection_names_several_blocks() {
     alt(&mut app, 'M');
     assert!(screen(&mut app, 120, 16).contains("No conflict left to resolve in this file"));
 }
+
+/// `Alt+R` ouvre le journal du modèle : ce qu'il se dit pendant qu'il travaille,
+/// puis ce qui s'est passé une fois la demande finie ou abandonnée.
+#[test]
+fn the_reasoning_of_the_model_can_be_read() {
+    use crate::ai::Entry;
+    let dir = make_conflict("trace", &[]);
+    let mut app = open(&dir);
+
+    // Sans demande, il n'y a rien à lire, et c'est dit.
+    let mut idle = open(&dir);
+    alt(&mut idle, 'r');
+    assert!(idle.trace.is_none());
+    assert!(screen(&mut idle, 100, 14).contains("No request to the model yet"));
+
+    let seg = app.sheet().unwrap().pos().seg;
+    let before = text(&app);
+    app.waiting_on(seg);
+    assert!(screen(&mut app, 110, 14).contains("Alt+R its reasoning"), "la ligne d'état dit où regarder");
+    alt(&mut app, 'r');
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("The model at work · lmstudio/petit"), "{shown}");
+    assert!(shown.contains("Waiting for the first words of the model"), "{shown}");
+
+    // Le journal se remplit sous les yeux.
+    let journal = &mut app.pending.as_mut().unwrap().ask.journal;
+    journal.push(Entry::Round(1));
+    journal.push(Entry::Thinking("Les deux côtés renomment la même ".to_string()));
+    journal.push(Entry::Thinking("fonction.".to_string()));
+    journal.push(Entry::Tool { what: "grep beta".to_string(), got: "deux.txt:1:beta".to_string() });
+    journal.push(Entry::Spent { input: 812, output: 64, stop: "calls tools".to_string() });
+    let shown = screen(&mut app, 100, 20);
+    for part in ["Round 1", "| Les deux côtés renomment la même fonction.", "-> grep beta", "deux.txt:1:beta", "812 tokens in · 64 out · calls tools"] {
+        assert!(shown.contains(part), "« {part} » manque : {shown}");
+    }
+
+    // Le journal ouvert, les touches sont à lui : rien ne s'édite, et Échap le
+    // referme sans renoncer à la demande.
+    press(&mut app, "jkgG ");
+    assert_eq!(text(&app), before);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.trace.is_none() && app.pending.is_some(), "Échap ferme le journal, pas la demande");
+
+    // Abandonnée, la demande laisse son journal, et sa fin dit pourquoi.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.pending.is_none());
+    alt(&mut app, 'r');
+    let shown = screen(&mut app, 100, 20);
+    assert!(shown.contains("The last request · lmstudio/petit"), "{shown}");
+    assert!(shown.contains("Round 1") && shown.contains("End: given up"), "{shown}");
+    alt(&mut app, 'r');
+    assert!(app.trace.is_none(), "Alt+R le referme aussi");
+}
+
+/// Un long journal suit sa fin tant qu'on ne remonte pas, et ne remonte pas
+/// au-delà de son début.
+#[test]
+fn a_long_journal_follows_its_end() {
+    use crate::ai::Entry;
+    let dir = make_conflict("trace-long", &[]);
+    let mut app = open(&dir);
+    let seg = app.sheet().unwrap().pos().seg;
+    app.waiting_on(seg);
+    let journal = &mut app.pending.as_mut().unwrap().ask.journal;
+    for round in 1..=30 {
+        journal.push(Entry::Round(round));
+        journal.push(Entry::Said(format!("réponse {round}")));
+    }
+    alt(&mut app, 'r');
+    let shown = screen(&mut app, 100, 16);
+    assert!(shown.contains("réponse 30") && !shown.contains("Round 1 "), "la fin d'abord : {shown}");
+
+    press(&mut app, "g");
+    let shown = screen(&mut app, 100, 16);
+    assert!(shown.contains("Round 1 ") && !shown.contains("réponse 30"), "g remonte au début : {shown}");
+    assert!(shown.contains("G follows the end"), "{shown}");
+    let top = app.trace.unwrap().back;
+    press(&mut app, "k");
+    screen(&mut app, 100, 16);
+    assert_eq!(app.trace.unwrap().back, top, "pas plus haut que le début");
+
+    // Revenu en bas, ce qui arrive se voit de nouveau.
+    press(&mut app, "G");
+    app.pending.as_mut().unwrap().ask.journal.push(Entry::Said("la dernière".to_string()));
+    assert!(screen(&mut app, 100, 16).contains("la dernière"));
+}
+
+/// Une demande qui échoue le dit, garde son journal, et rend le bloc : la
+/// raison de l'arrêt se lit en entier dans le journal.
+#[test]
+fn a_failed_request_tells_why() {
+    use crate::ai::{Entry, Step};
+    let dir = make_conflict("trace-failed", &[]);
+    let mut app = open(&dir);
+    let seg = app.sheet().unwrap().pos().seg;
+    let to = app.fed_on(seg);
+    let why = "the answer was cut at the token limit after 32768 tokens, all of them spent thinking: raise limit.output, or make the model think less";
+    for step in [
+        Step::Log(Entry::Round(1)),
+        Step::Doing("thinking".to_string()),
+        Step::Log(Entry::Thinking("Je pèse, je pèse…".to_string())),
+        Step::Log(Entry::Spent { input: 812, output: 32768, stop: "cut at the token limit".to_string() }),
+        Step::Log(Entry::Ended(why.to_string())),
+        Step::Done(Err(why.to_string())),
+    ] {
+        to.send(step).unwrap();
+    }
+    assert!(app.tick(), "la fin de la demande se dessine");
+    assert!(app.pending.is_none() && app.review.is_none());
+    // Même sur un écran étroit, on sait qu'il s'est arrêté et où lire pourquoi.
+    let shown = screen(&mut app, 80, 20);
+    assert!(shown.contains("The model stopped · Alt+R tells more · the answer was cut at the token limit"), "{shown}");
+
+    alt(&mut app, 'r');
+    let shown = screen(&mut app, 80, 24);
+    // Le texte du panneau, ses lignes repliées remises bout à bout.
+    let inside = |line: &str| line.split('│').nth(1).map(|text| text.trim().to_string());
+    let flat: String = shown.lines().filter_map(inside).collect::<Vec<_>>().join(" ");
+    assert!(shown.contains("The last request · lmstudio/petit"), "{shown}");
+    for part in ["| Je pèse, je pèse…", "812 tokens in · 32768 out · cut at the token limit", "raise limit.output, or make the model think less"] {
+        assert!(flat.contains(part), "« {part} » manque : {shown}");
+    }
+    // Le bloc est rendu : on peut résoudre à la main, ou redemander.
+    key(&mut app, KeyCode::Esc);
+    let before = text(&app);
+    press(&mut app, ">");
+    assert_ne!(text(&app), before);
+}

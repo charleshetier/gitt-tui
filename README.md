@@ -90,7 +90,7 @@ Without a system clipboard — a remote session, a terminal with no display serv
 
 The model does not merely read the block. It is given the three versions, the lines around them, and the commits of each side on that file — then it reads the repository itself, with five read-only tools: `git_log` and `git_show` for the intent behind a change, `git_diff` for a whole side, `read_file` for the code as it stands, and `grep` for where something went. That last one is the point of the exercise: when a side moved or renamed the code the other side changed, the resolution is not in the block, and a model that cannot look around will quietly drop one side's work. It has no tool that writes.
 
-While it works, the block belongs to it: its result turns violet, a spinner runs in both gutters, the whole block fades a shade, and the result stops taking edits — a proposal is written for the block the model read, so that block must not move under it. Reading, searching, copying and changing file all stay open. The status bar says what it is reading and for how long; `Esc` gives it up and hands the block back. The answer arrives in the result in violet — a shade that is neither taken, dropped nor edited, so a proposal is never mistaken for a decision:
+While it works, the block belongs to it: its result turns violet, a spinner runs in both gutters, the whole block fades a shade, and the result stops taking edits — a proposal is written for the block the model read, so that block must not move under it. Reading, searching, copying and changing file all stay open. The status bar says what it is doing — thinking, answering, reading a file — and for how long; `Alt+R` opens its journal, and `Esc` gives it up, stops the call and hands the block back. The answer arrives in the result in violet — a shade that is neither taken, dropped nor edited, so a proposal is never mistaken for a decision:
 
 - `Enter` keeps it. It becomes an edit like any other, and `u` undoes it.
 - `Esc` refuses it: the result goes back to what it was, and `u` brings the proposal back if you change your mind.
@@ -103,15 +103,19 @@ While it works, the block belongs to it: its result turns violet, a spinner runs
 
 The proposals come back together and are judged one at a time. The status bar says which one you are on — `block 2/3` — and the cursor goes to it; `Enter` keeps it and moves to the next, `Esc` hands that one block back to its conflict without touching the others, `n` and `N` look at another before deciding, and `Alt+Enter` keeps all that are left. If the model stopped halfway, what it did propose is still yours to judge, and the tool says how many are missing. `u` undoes the whole review in one step.
 
+**Reading its mind.** A model that thinks for two minutes and a model that is stuck look the same from a spinner. `Alt+R` opens the journal of the request: what the model tells itself as it comes, what it answers, each tool it calls and what came back, each proposal — and the ones sent back to it — and, after every round, the tokens in and out and why the round ended. The panel follows the end while the model works; `j` `k`, the arrows, `PgUp` `PgDn` and `g` scroll back, `G` follows the end again, `Esc` or `Alt+R` closes it. The request goes on underneath, and `Esc` once more gives it up.
+
+The journal outlives the request, which is when it is needed most: `Alt+R` shows the last one until the next is asked, with how it ended. A request that fails says so in the message line and points there. The case worth knowing is the token limit: a thinking model can spend its whole answer reasoning and never reach the tool call, and the journal then ends with *the answer was cut at the token limit after 32768 tokens, all of them spent thinking* — raise `limit.output`, or make it think less (a lighter `chat_template_kwargs`, a lower reasoning budget). A model that refuses, a provider that returns an error, a server that goes silent: each ends the journal in its own words.
+
 While proposals are open nothing else writes to the result: each idea you try is laid over the result as it was before, and an edit made in between would be lost without a word. Decide, then edit.
 
-The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up. While it works the tool stays readable: move, search, copy, change file.
+The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up — two more for each further block, twenty at most. No clock cuts a round short: a model may think as long as it keeps sending something, and only a server silent for five minutes, or one that does not answer the connection within twenty seconds, is given up on. While it works the tool stays readable: move, search, copy, change file.
 
 What leaves your machine: the block in its three versions, the lines around it, the commit subjects of that file, and whatever the model then asks to read. A local server (LM Studio, Ollama) keeps all of it on the machine; a hosted provider does not. There is no model configured until you write one in `providers.json`, and `Alt+M` says so rather than guessing one.
 
 A terminal sends `Alt+M` as an escape sequence, which every terminal of Linux and Windows does; on macOS, Terminal.app needs *Use Option as Meta key*, or another key in `keys.json` — `"gitmerge": { "propose": "!", "propose-all": "alt+!" }` works without rebuilding anything.
 
-The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this.
+The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this. The answer is asked as a stream, which is what feeds the journal as the model thinks; a server that ignores the request and answers in one piece is read all the same, and `"stream": false` in the options of the model turns the stream off where a gateway cannot carry it — the journal then fills round by round instead of word by word.
 
 What it does not do yet: a file deleted on one side, a binary file and a file that is not UTF-8 are listed but have to be settled with git; the result always starts from the versions git keeps in its index, so hand edits already made in the conflicted file are not picked up (a message says so); and there is no selection with the mouse in this tool.
 
@@ -156,7 +160,7 @@ The action names are those of `gitlog` and `gitchange`:
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning`
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 
@@ -219,10 +223,13 @@ The file is read as opencode writes it: comments and trailing commas are allowed
 | `provider.<id>.options.headers` | headers a company portal wants besides the key; `{env:…}` too |
 | `provider.<id>.npm` | only to tell the dialect of Anthropic from the other |
 | `models.<id>.options` | sent with every request, and it wins over gitt's own defaults |
-| `models.<id>.limit.output` | tokens granted to the answer |
+| `models.<id>.limit.output` | tokens granted to the answer, reasoning included; 8192 without it |
+| `models.<id>.interleaved.field` | where the model reads its own reasoning back, from one round to the next |
 | `instructions` | files appended to what the model is told |
 
-`models.<id>.options` is what makes a server behave: a vLLM that starts in non-thinking mode only reasons if `chat_template_kwargs.enable_thinking` is sent, and `temperature` there replaces the 0 gitt would otherwise ask for.
+`models.<id>.options` is what makes a server behave: a vLLM that starts in non-thinking mode only reasons if `chat_template_kwargs.enable_thinking` is sent, and `temperature` there replaces the 0 gitt would otherwise ask for. It is also where `"stream": false` goes.
+
+A request spans several rounds, and a model served with `preserve_thinking` expects to find what it thought in the earlier ones. `interleaved.field` names the field of its messages where gitt puts it back — `reasoning` for a vLLM, `reasoning_content` for others. Without it the reasoning is shown in the journal and not sent again.
 
 ```jsonc
 "models": {
@@ -232,12 +239,13 @@ The file is read as opencode writes it: comments and trailing commas are allowed
       "temperature": 0.6,
       "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true },
     },
+    "interleaved": { "field": "reasoning" },
     "limit": { "output": 32768 },
   },
 },
 ```
 
-Ignored, with no complaint: `variants` (gitt asks once, the same way), `reasoning`, `tool_call` and `interleaved` (it reads the answer and the tool calls, never the reasoning field), `limit.context`, and `models.<id>.id`, whose key already says it.
+Ignored, with no complaint: `variants` (gitt asks once, the same way), `reasoning` and `tool_call` (it asks for tools in any case, and shows whatever reasoning comes), `limit.context`, and `models.<id>.id`, whose key already says it.
 
 `instructions` adds files whose content is appended to what the model is told — the habits of the house, or the language you want the reasons in:
 

@@ -13,7 +13,8 @@ use crate::kit::paint::{
     draw_flash, draw_help, draw_panel, draw_repo_title, find_status, mark_span, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
-use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, MAX_BLOCKS, Pick, Review, SCROLL_MARGIN, Sheet};
+use crate::ai::{Entry, Journal};
+use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, MAX_BLOCKS, Pick, Review, SCROLL_MARGIN, Sheet, Trace};
 use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
@@ -143,9 +144,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(review) = app.review.as_ref().filter(|review| review.explain) {
         draw_why(buf, area, review);
     }
+    // Le journal du modèle, par-dessus tout le reste. Sa lecture se borne ici à
+    // ce qu'il contient : remonter au-delà du début ne mène nulle part.
+    if let Some(trace) = app.trace {
+        let back = match app.shown_journal() {
+            Some((journal, live)) => draw_trace(buf, area, journal, live, trace.back, app.plain),
+            None => 0,
+        };
+        app.trace = Some(Trace { back });
+    }
     // Le curseur du terminal se pose en dernier, et seulement quand rien ne
     // recouvre le document : sinon le terminal n'en montre aucun.
-    let busy = app.help || app.confirm.is_some() || app.prompt.is_some() || app.review.as_ref().is_some_and(|review| review.explain);
+    let busy =
+        app.help || app.confirm.is_some() || app.prompt.is_some() || app.trace.is_some() || app.review.as_ref().is_some_and(|review| review.explain);
     if let Some(at) = caret.filter(|_| !busy) {
         frame.set_cursor_position(at);
     }
@@ -658,7 +669,7 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
             1 => String::new(),
             blocks => format!(" about {blocks} conflicts"),
         };
-        let text = format!("asking {}{about} · {} · {}s · Esc gives it up", ask.model, ask.doing, ask.waited());
+        let text = format!("asking {}{about} · {} · {}s · Alt+R its reasoning · Esc gives it up", ask.model, ask.doing, ask.waited());
         put(buf, area.x + 1, area.y, end, &text, base.fg(ACCENT).add_modifier(Modifier::BOLD));
         return;
     }
@@ -804,6 +815,100 @@ fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
     }
 }
 
+/// Le journal d'une demande au modèle : ce qu'il se dit à mesure qu'il le pense,
+/// les outils qu'il appelle et ce qu'ils rendent, ce que chaque aller-retour a
+/// coûté, et ce qui a mis fin à la demande. Il suit ce qui s'écrit tant qu'on ne
+/// remonte pas. Rend le nombre de lignes remontées, borné à ce qu'il y a à lire.
+fn draw_trace(buf: &mut Buffer, area: Rect, journal: &Journal, live: bool, back: usize, plain: bool) -> usize {
+    /// Le ton d'une ligne du journal.
+    #[derive(Clone, Copy)]
+    enum Tone {
+        Title,
+        Thought,
+        Plain,
+        Dim,
+        Good,
+        Bad,
+    }
+    let w = area.width.saturating_sub(6).clamp(30.min(area.width), 118);
+    let h = area.height.saturating_sub(2).clamp(5.min(area.height), 60);
+    let room = (w.saturating_sub(7)).max(10) as usize;
+    let (arrow, mark, again, bar) = match plain {
+        true => ("->", "*", "~", "|"),
+        false => ("→", "✓", "↻", "┊"),
+    };
+    let mut lines: Vec<(Tone, String)> = Vec::new();
+    for entry in &journal.entries {
+        match entry {
+            Entry::Round(round) => {
+                if !lines.is_empty() {
+                    lines.push((Tone::Plain, String::new()));
+                }
+                lines.push((Tone::Title, format!("Round {round}")));
+            }
+            // Ce qu'il se dit, en retrait derrière un filet : on le distingue
+            // d'un coup d'œil de ce qu'il répond.
+            Entry::Thinking(text) => {
+                lines.extend(fold(text.trim(), room - 2).into_iter().map(|line| (Tone::Thought, format!("{bar} {line}"))));
+            }
+            Entry::Said(text) => lines.extend(fold(text.trim(), room).into_iter().map(|line| (Tone::Plain, line))),
+            Entry::Tool { what, got } => {
+                lines.push((Tone::Plain, format!("{arrow} {what}")));
+                if !got.is_empty() {
+                    lines.push((Tone::Dim, format!("   {}", tail(got, room as u16 - 3))));
+                }
+            }
+            Entry::Proposed(text) => match text.starts_with("sent back") {
+                true => lines.extend(fold(text, room - 2).into_iter().map(|line| (Tone::Bad, format!("{again} {line}")))),
+                false => lines.push((Tone::Good, format!("{mark} {text}"))),
+            },
+            Entry::Nudged(text) => lines.extend(fold(&format!("asked again: {text}"), room - 2).into_iter().map(|line| (Tone::Dim, format!("{again} {line}")))),
+            Entry::Spent { input, output, stop } => {
+                let spent = match (input, output) {
+                    (0, 0) => stop.clone(),
+                    _ => format!("{input} tokens in · {output} out · {stop}"),
+                };
+                lines.push((Tone::Dim, format!("   {spent}")));
+            }
+            Entry::Ended(text) => {
+                lines.push((Tone::Plain, String::new()));
+                let tone = if text.ends_with("proposed") { Tone::Good } else { Tone::Bad };
+                lines.extend(fold(&format!("End: {text}"), room).into_iter().map(|line| (tone, line)));
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push((Tone::Dim, "Waiting for the first words of the model…".to_string()));
+    }
+    let inner = h.saturating_sub(2) as usize;
+    let most = lines.len().saturating_sub(inner);
+    let back = back.min(most);
+    let panel = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    let title = match live {
+        true => format!(" The model at work · {} ", journal.model),
+        false => format!(" The last request · {} ", journal.model),
+    };
+    let hint = match back {
+        0 => " j k scroll · Esc closes ",
+        _ => " j k scroll · G follows the end · Esc closes ",
+    };
+    draw_panel(buf, panel, &title, hint);
+    let base = Style::new().bg(PANEL_BG);
+    let (x0, right) = (panel.x + 3, panel.right() - 1);
+    for (at, (tone, text)) in lines.iter().skip(most - back).take(inner).enumerate() {
+        let style = match tone {
+            Tone::Title => base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD),
+            Tone::Thought => base.fg(DIM).add_modifier(Modifier::ITALIC),
+            Tone::Plain => base,
+            Tone::Dim => base.fg(DIM),
+            Tone::Good => base.fg(Color::LightGreen).add_modifier(Modifier::BOLD),
+            Tone::Bad => base.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+        };
+        put(buf, x0, panel.y + 1 + at as u16, right, text, style);
+    }
+    back
+}
+
 /// Coupe un texte en lignes qui tiennent dans la largeur, aux espaces.
 fn fold(text: &str, room: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -835,8 +940,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("> <", "Take ours / theirs, or click » «; the other then adds up"),
     ("Space", "Keep the result as it is: the conflict is settled"),
     ("m M", "Merge a simple conflict word to word / all of the file"),
-    ("Ctrl+S  S", "Write the result to the file / and stage it (git add)"),
-    ("R", "Read the conflicts again from git"),
+    ("Ctrl+S S R", "Write the result / and stage it (git add) · R reads git again"),
     ("", ""),
     ("", "Editing the result · Esc goes back to normal mode"),
     ("i a I A", "Insert at / after the cursor, at the line start / end"),
@@ -848,6 +952,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Model"),
     ("Alt+M", "Ask the model: this conflict, or those selected; Shift: all"),
     ("Alt+N", "The same, after a note for the model"),
+    ("Alt+R", "Its reasoning, live or after: tools, tokens, why it stopped"),
     ("Enter Esc", "Keep / refuse a proposal · e why · Tab idea · n N the others"),
     ("", ""),
     ("", "Other"),

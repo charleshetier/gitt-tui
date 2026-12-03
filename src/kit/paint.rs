@@ -4,6 +4,7 @@
 //! suite un seul visage.
 
 use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -196,6 +197,46 @@ pub fn put_tinted(
     }
 }
 
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Date civile (UTC) d'un horodatage Unix.
+pub fn civil(t: i64) -> (i64, i64, i64) {
+    let z = t.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Âge d'un commit : « 5 h » dans le graphe, « il y a 5 h » dans le volet.
+pub fn relative(now: i64, t: i64, long: bool) -> String {
+    if t == 0 {
+        return String::new();
+    }
+    let age = now - t;
+    let short = match age {
+        0..60 => return "just now".to_string(),
+        60..3600 => format!("{} min", age / 60),
+        3600..86_400 => format!("{} h", age / 3600),
+        86_400..172_800 => return "yesterday".to_string(),
+        172_800..2_592_000 => format!("{} d", age / 86_400),
+        _ => {
+            let (y, m, d) = civil(t);
+            return format!("{y:04}-{m:02}-{d:02}");
+        }
+    };
+    if long { format!("{short} ago") } else { short }
+}
+
 /// Cadre d'un panneau flottant : fond uni, titre en haut, rappel de fermeture en bas.
 pub fn draw_panel(buf: &mut Buffer, panel: Rect, title: &str, close: &str) {
     if panel.is_empty() {
@@ -375,5 +416,29 @@ pub fn draw_find_bar(buf: &mut Buffer, area: Rect, label: &str, query: &str, edi
     let x = put(buf, x, area.y, text_end, &shown, base.fg(Color::White));
     if editing {
         put(buf, x, area.y, text_end, " ", Style::new().bg(Color::Gray));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(1_700_000_000), (2023, 11, 14));
+        assert_eq!(civil(951_782_400), (2000, 2, 29));
+    }
+
+    #[test]
+    fn relative_ages() {
+        let now = 1_700_000_000;
+        assert_eq!(relative(now, now - 30, false), "just now");
+        assert_eq!(relative(now, now - 5 * 3600, false), "5 h");
+        assert_eq!(relative(now, now - 5 * 3600, true), "5 h ago");
+        assert_eq!(relative(now, now - 30 * 3600, true), "yesterday");
+        assert_eq!(relative(now, now - 3 * 86_400, false), "3 d");
+        assert_eq!(relative(now, 0, false), "");
+        assert_eq!(relative(now, 951_782_400, false), "2000-02-29");
     }
 }

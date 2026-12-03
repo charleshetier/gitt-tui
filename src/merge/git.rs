@@ -100,6 +100,9 @@ pub struct Incoming {
     pub operation: &'static str,
     /// La branche qui arrive, ou à défaut son commit en abrégé.
     pub name: String,
+    /// La référence que git tient sur ce qui arrive : `MERGE_HEAD` et ses
+    /// pareilles. Vide quand il n'y en a pas.
+    pub head: &'static str,
 }
 
 impl Incoming {
@@ -124,9 +127,9 @@ pub fn incoming(root: &Path) -> Incoming {
             .ok()
             .and_then(|refs| refs.lines().next().map(str::to_string));
         let name = branch.or_else(|| Oid::from_hex(hex).map(Oid::short)).unwrap_or_else(|| hex.to_string());
-        return Incoming { operation, name };
+        return Incoming { operation, name, head };
     }
-    Incoming { operation: "", name: "theirs".to_string() }
+    Incoming { operation: "", name: "theirs".to_string(), head: "" }
 }
 
 /// Nom de notre côté : la branche courante.

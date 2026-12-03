@@ -2,7 +2,6 @@
 //! cliquable est mémorisée pour traduire les clics en actions.
 
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -10,10 +9,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::kit::Tool;
+use crate::kit::history;
 use crate::kit::paint::{
     ACCENT, CARD_BG, CHIP_BG, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SELECT_BG, SYNTAX_TONES, TONES,
     Tones, VOID_BG, draw_find_bar, draw_flash, draw_help, draw_menu, draw_panel, draw_rows, MenuRow, draw_repo_title, find_status, mark_span,
-    put, put_right, put_tinted, split_words, tail, thousands, width,
+    now_secs, put, put_right, put_tinted, relative, split_words, tail, thousands, width,
 };
 use crate::log::app::{App, CodeHit, DiffView, FilesState, Find, HierState, HitMap, NodeStyle, Prompt, Scope, Side};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, NO_LINE, inline_changes};
@@ -55,46 +55,6 @@ const COPY_PLAIN: &str = "⧉";
 
 fn palette(index: u8) -> Color {
     PALETTE[index as usize % PALETTE.len()]
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-/// Date civile (UTC) d'un horodatage Unix.
-fn civil(t: i64) -> (i64, i64, i64) {
-    let z = t.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
-/// Âge d'un commit : « 5 h » dans le graphe, « il y a 5 h » dans le volet.
-fn relative(now: i64, t: i64, long: bool) -> String {
-    if t == 0 {
-        return String::new();
-    }
-    let age = now - t;
-    let short = match age {
-        0..60 => return "just now".to_string(),
-        60..3600 => format!("{} min", age / 60),
-        3600..86_400 => format!("{} h", age / 3600),
-        86_400..172_800 => return "yesterday".to_string(),
-        172_800..2_592_000 => format!("{} d", age / 86_400),
-        _ => {
-            let (y, m, d) = civil(t);
-            return format!("{y:04}-{m:02}-{d:02}");
-        }
-    };
-    if long { format!("{short} ago") } else { short }
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -175,6 +135,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_menu(buf, Rect::new(area.x, body_y, area.width, body_h), " Search ", SEARCH_KINDS, sign);
     }
     draw_branch_panels(buf, app, Rect::new(area.x, body_y, area.width, body_h));
+    if let Some(history) = &mut app.history {
+        history::draw(buf, area, history, now_secs());
+    }
     if app.help {
         draw_help(buf, area, if app.tool == Tool::Changes { CHANGES_SHORTCUTS } else { SHORTCUTS });
     }
@@ -1129,8 +1092,7 @@ fn draw_hierarchy(buf: &mut Buffer, app: &mut App, header: Rect, body: Rect) {
 const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Navigation"),
     ("↑ ↓  j k", "Move the selection, scroll a diff"),
-    ("PgUp PgDn", "Move by one page"),
-    ("g G  Home End", "Jump to the first / last item"),
+    ("PgUp PgDn · g G", "Move by one page · jump to the first / last item"),
     ("H", "Jump to the HEAD commit in the graph, without opening it"),
     ("Enter", "Open the commit, the file diff, then the whole file"),
     ("n N", "Next / previous change in a diff or in the whole file"),
@@ -1143,6 +1105,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Actions"),
     ("y", "Copy: yy the line, ym message, yt tag, yb branch, yc hash"),
     ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
+    ("L", "History of the file, or of the change on screen"),
     ("b h · b f", "Branch hierarchy · pick the branches of the graph"),
     ("b t · r", "Show or hide the tags · in the hierarchy, root here"),
     ("b o · b O", "Hide the remote branches (origin) · show only them"),
@@ -1162,8 +1125,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
 const CHANGES_SHORTCUTS: &[(&str, &str)] = &[
     ("", "Navigation"),
     ("↑ ↓  j k", "Move the selection, scroll a diff"),
-    ("PgUp PgDn", "Move by one page"),
-    ("g G  Home End", "Jump to the first / last item"),
+    ("PgUp PgDn · g G", "Move by one page · jump to the first / last item"),
     ("Enter", "Open the file diff, then the whole file"),
     ("n N", "Next / previous change in a diff or in the whole file"),
     ("Tab", "Next file, without leaving the view; Shift+Tab: previous"),
@@ -1175,6 +1137,7 @@ const CHANGES_SHORTCUTS: &[(&str, &str)] = &[
     ("", "Actions"),
     ("y", "Copy: yy the path, yn the file name, yp the full path"),
     ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
+    ("L", "History of the file, or of the change on screen"),
     ("z", "Wrap or cut the long lines"),
     ("R", "Refresh: read the changes again"),
     ("?", "Show or hide this panel"),
@@ -1393,25 +1356,6 @@ mod tests {
         }
         // L'ancienne paire rouge, celle qui ne se voyait pas.
         assert_eq!(glow(shown(Color::Indexed(88))) - glow(shown(Color::Indexed(52))), 8);
-    }
-
-    #[test]
-    fn civil_dates() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(1_700_000_000), (2023, 11, 14));
-        assert_eq!(civil(951_782_400), (2000, 2, 29));
-    }
-
-    #[test]
-    fn relative_ages() {
-        let now = 1_700_000_000;
-        assert_eq!(relative(now, now - 30, false), "just now");
-        assert_eq!(relative(now, now - 5 * 3600, false), "5 h");
-        assert_eq!(relative(now, now - 5 * 3600, true), "5 h ago");
-        assert_eq!(relative(now, now - 30 * 3600, true), "yesterday");
-        assert_eq!(relative(now, now - 3 * 86_400, false), "3 d");
-        assert_eq!(relative(now, 0, false), "");
-        assert_eq!(relative(now, 951_782_400, false), "2000-02-29");
     }
 
     #[test]

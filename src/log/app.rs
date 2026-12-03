@@ -5,11 +5,13 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
 
 use crate::kit::Tool;
 use crate::kit::find::Needle;
 use crate::kit::git::output;
+use crate::kit::history::{self, History, Lines, Outcome};
 use crate::kit::notice::{Clipboard, Flash};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, SideBySide};
 use crate::log::git::{
@@ -165,6 +167,30 @@ impl DiffView {
         (0..self.len())
             .filter(|&row| self.changed(row) && (row == 0 || !self.changed(row - 1)))
             .map(|row| row.saturating_sub(CHANGE_MARGIN))
+    }
+
+    /// Le bloc de modifications qu'on regarde : le premier qui commence à
+    /// l'écran, sinon le dernier au-dessus. Rend ses lignes dans l'ancien et
+    /// dans le nouveau fichier, comptées de 1, bornes comprises ; un côté sans
+    /// ligne — un ajout pur, un retrait pur — n'en a pas.
+    pub fn block_lines(&self) -> Option<(Option<Lines>, Option<Lines>)> {
+        let starts = || (0..self.len()).filter(|&row| self.changed(row) && (row == 0 || !self.changed(row - 1)));
+        let start = starts().find(|&row| row >= self.top).or_else(|| starts().next_back())?;
+        let (mut old, mut new): (Option<Lines>, Option<Lines>) = (None, None);
+        let grow = |range: &mut Option<Lines>, line: u32| {
+            let line = line as usize;
+            *range = Some(range.map_or((line, line), |(first, last)| (first.min(line), last.max(line))));
+        };
+        for row in (start..self.len()).take_while(|&row| self.changed(row)) {
+            for side in [Side::Left, Side::Right] {
+                match self.code(row, side) {
+                    Some(line) if line.kind == LineKind::Del => grow(&mut old, line.old),
+                    Some(line) if line.kind == LineKind::Add => grow(&mut new, line.new),
+                    _ => {}
+                }
+            }
+        }
+        Some((old, new))
     }
 
     /// Ligne de code d'une ligne de la vue, du côté demandé : ni un en-tête de
@@ -493,6 +519,12 @@ impl CopyLine {
 
 pub enum Action {
     Quit,
+    /// `L` : l'historique du fichier qu'on regarde.
+    History,
+    /// Le panneau de l'historique est ouvert : touches, molette et clics sont à lui.
+    HistoryKey(KeyEvent),
+    HistoryScroll(isize),
+    HistoryClick(u16, u16),
     /// Remonte d'un niveau ; au niveau 1, quitte si `quit` est vrai.
     Back { quit: bool },
     Move(isize),
@@ -624,6 +656,11 @@ pub struct App {
     goto: Option<(Oid, usize)>,
     /// Écart entre la ligne sélectionnée et le haut de l'écran, à rétablir après un rafraîchissement.
     keep_offset: Option<usize>,
+    /// L'historique d'un fichier, ouvert par `L` par-dessus ce qu'on regarde.
+    pub history: Option<History>,
+    /// Où l'on se rend depuis l'historique : ce commit, puis ce fichier, dès
+    /// que le graphe puis la liste des fichiers les ont.
+    land: Option<(Oid, String)>,
     meta_reader: MetaReader,
     meta_cache: HashMap<usize, Meta>,
     diffs: DiffWorker,
@@ -683,6 +720,8 @@ impl App {
             goto_end: false,
             goto: None,
             keep_offset: None,
+            history: None,
+            land: None,
             meta_cache: HashMap::new(),
             clipboard: Clipboard::default(),
         };
@@ -785,7 +824,7 @@ impl App {
 
     /// Vrai tant qu'un travail de fond peut encore changer l'écran.
     pub fn busy(&self) -> bool {
-        if self.live_at.is_some() {
+        if self.live_at.is_some() || self.history.as_ref().is_some_and(History::loading) {
             return true;
         }
         let loading_log = !self.log_done && self.loaded_rows() < self.wanted_rows();
@@ -815,6 +854,9 @@ impl App {
         }
         changed |= self.pump_log();
         changed |= self.pump_worker();
+        if let Some(history) = &mut self.history {
+            changed |= history.poll();
+        }
         changed | self.flash.expire()
     }
 
@@ -851,6 +893,10 @@ impl App {
             if let Some(row) = self.store.find(&oid, scanned) {
                 self.goto = None;
                 self.show_row(row);
+                // On s'y rendait depuis l'historique d'un fichier : le commit s'ouvre.
+                if self.land.as_ref().is_some_and(|(wanted, _)| *wanted == oid) {
+                    self.open_commit(row);
+                }
                 // Après un rafraîchissement, la ligne revient à la hauteur où elle était.
                 if let Some(offset) = self.keep_offset.take() {
                     self.top = row.saturating_sub(offset);
@@ -882,6 +928,7 @@ impl App {
 
     fn pump_worker(&mut self) -> bool {
         let mut changed = false;
+        let mut landed: Option<String> = None;
         while let Ok(msg) = self.diffs.rx.try_recv() {
             match msg {
                 DiffMsg::Files { id, result } => {
@@ -894,6 +941,15 @@ impl App {
                             Err(err) => FilesState::Failed(err),
                         };
                         changed = true;
+                        landed = self.land.take_if(|(oid, _)| *oid == pane.oid).map(|(_, path)| path);
+                    }
+                    // Venu de l'historique d'un fichier : c'est lui qu'on ouvre,
+                    // sous le nom qu'il portait dans ce commit.
+                    if let Some(path) = landed.take()
+                        && let Some(FilesState::Ready(files)) = self.pane.as_ref().map(|pane| &pane.files)
+                        && let Some(index) = files.iter().position(|file| file.path == path || file.old_path.as_deref() == Some(path.as_str()))
+                    {
+                        self.open_file(index);
                     }
                 }
                 DiffMsg::Lines { id, lines, done } => {
@@ -1739,6 +1795,35 @@ impl App {
         }
     }
 
+    /// `L` : l'historique du fichier qu'on regarde, et des seules lignes du
+    /// changement à l'écran quand un diff est ouvert.
+    fn open_history(&mut self) {
+        let Some((pane, file)) = self.pane.as_ref().zip(self.focus_file()) else {
+            return self.set_flash("Select a file first: L shows its history");
+        };
+        let worktree = pane.oid.is_worktree();
+        let block = pane.full.as_ref().or(pane.diff.as_ref()).and_then(DiffView::block_lines);
+        // Un commit se lit d'où il est, avec les lignes de sa version. Ce qui
+        // n'est pas commité part de HEAD : ce sont les lignes d'avant qui ont
+        // une histoire, sous le nom d'avant.
+        let (tip, path, lines) = match worktree {
+            true => ("HEAD".to_string(), file.old_path.clone().unwrap_or_else(|| file.path.clone()), block.and_then(|(old, _)| old)),
+            false => (pane.oid.to_hex(), file.path.clone(), block.and_then(|(_, new)| new)),
+        };
+        let sides = vec![history::Side { title: "History".to_string(), tip, since: None, lines }];
+        self.history = Some(History::open(&self.repo.root, &path, sides, self.tool == Tool::Log));
+    }
+
+    /// `Entrée` dans l'historique : on va au commit dans le graphe, il
+    /// s'ouvre, et le fichier avec lui.
+    fn land_on(&mut self, oid: Oid, path: String) {
+        self.goto_commit(oid);
+        self.land = Some((oid, path));
+        if self.goto.is_none() && self.store.len() > self.selected && self.store.oid(self.selected) == oid {
+            self.open_commit(self.selected);
+        }
+    }
+
     /// Commit dont on parle : la branche sous le curseur dans la hiérarchie,
     /// le commit ouvert, sinon celui de la ligne. Les modifications non
     /// commitées n'en sont pas un.
@@ -1987,6 +2072,30 @@ impl App {
     pub fn apply(&mut self, action: Action) {
         // Toute action renonce au fichier entier attendu ; passer au voisin le redemande.
         self.full_next = false;
+        // De même pour l'endroit où l'on se rendait depuis l'historique.
+        self.land = None;
+        // L'historique ouvert retient tout : on le lit, on y copie, on le referme.
+        if let Some(history) = &mut self.history {
+            match action {
+                Action::HistoryKey(key) => match history.key(key, &mut self.clipboard) {
+                    Outcome::Close => self.history = None,
+                    Outcome::Said(told) => self.flash.set(told),
+                    Outcome::Open(hex) => {
+                        let path = history.path.clone();
+                        self.history = None;
+                        if let Some(oid) = Oid::from_hex(&hex) {
+                            self.land_on(oid, path);
+                        }
+                    }
+                    Outcome::Stay => {}
+                },
+                Action::HistoryScroll(delta) => history.scroll_by(delta),
+                Action::HistoryClick(column, row) => history.click(column, row),
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
         // Le panneau des raccourcis recouvre tout : il ne laisse passer que sa fermeture.
         if self.help || matches!(action, Action::ToggleHelp) {
             match action {
@@ -2050,6 +2159,8 @@ impl App {
                 return;
             }
             Action::CopySelected => return self.copy_or_ask(),
+            Action::History => return self.open_history(),
+            Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => return,
             Action::PickBranches => return self.open_picker(),
             // Cacher les branches distantes quand elles sont seules ramène aux locales.
             Action::ToggleRemotes => {
@@ -2071,6 +2182,8 @@ impl App {
         }
         match action {
             Action::Quit => self.should_quit = true,
+            // Traitées plus haut, dans toutes les vues.
+            Action::History | Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => {}
             Action::PickLines => self.pick_lines(),
             // Une sélection de lignes tient le pas sur la lecture : les touches
             // de déplacement l'étendent, et on en sort avant de remonter.

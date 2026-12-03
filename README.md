@@ -66,6 +66,23 @@ Drag the mouse over the code of a diff to select it: the text is copied to the c
 
 Press `H` in the graph to jump to the HEAD commit, without opening it.
 
+### The history of a file
+
+Press `L` on a file — selected in a list, or open as a diff or whole — to read its history without leaving where you are: a panel opens over the view, with the commits that touched the file on one side and, for the one selected, its whole message and what it changed in that file on the other. Renames are followed. `Esc` closes it, and the view underneath has not moved.
+
+On a diff the panel opens narrower than the file: on **the lines of the change on screen** — the first one shown, the one `n` just brought you to. Git follows those lines from commit to commit (`git log -L`), so in a file of two thousand lines you read the two or three commits that wrote this block, and of each only what it did to it. `Tab` widens to the whole file and narrows back.
+
+| | |
+|---|---|
+| `j` `k` `g` `G` | choose a commit |
+| `PgUp` `PgDn` `Space` | scroll what it changed; the wheel does too |
+| `Tab` | the block ↔ the whole file |
+| `Enter` | in `gitlog`, go to that commit in the graph, with the file open; elsewhere, give the whole panel to the detail |
+| `y` | the copy menu, on this commit: `yy` `yc` hash, `yh` short, `ym` message, `ys` subject, `ya` author, `yd` date |
+| `Esc` `q` `L` | close |
+
+A commit is read from where it stands: the history stops at the commit you are looking at. What is not committed yet starts from HEAD, and the lines followed are the ones the change replaces. The hundred most recent commits are read, in the background — following lines through a long history can take a second or two.
+
 Press `z` to wrap the long lines instead of cutting them, in the graph and in the code of a diff; press it again to cut them. In the graph, the branches and tags of a commit also wrap onto the next rows rather than ending in a `+N`, so a commit that carries many of them shows them all.
 
 Press `b` for the branch commands: `b` `f` opens the list of branches, to pick with `Space` the ones the graph shows (`v` checks all or none, `/` searches the list, `Enter` applies); `b` `o` shows or hides the remote branches, `b` `O` shows the remote branches only; `b` `t` shows or hides the tags; `b` `h` opens the branch hierarchy.
@@ -98,6 +115,8 @@ Without a system clipboard — a remote session, a terminal with no display serv
 `Ctrl+S` writes the result to the file and nothing more. `S` writes it and stages the file (`git add`), which tells git its conflict is resolved, then opens the next file that still waits; it refuses while a conflict of the file is not settled. When every file is staged, the tool says how to conclude: `git commit` for a merge, `git rebase --continue` for a rebase. Quitting asks first when a result is not written.
 
 `/` searches the result, `z` wraps the long lines and `R` reads the conflicts again from git, as in the other tools.
+
+**What each side did.** `L` opens [the history](#the-history-of-a-file) of what the cursor is on, cut in two: **Ours** and **Theirs**, each with the commits of its branch since the common ancestor. On a conflict or a changed block, these are the commits that touched *those lines* — usually one or two a side, which is the whole question of a conflict: who changed this, and why. Read the messages, look at what each commit did to the block, then decide. `Tab` widens to everything each side did to the file. A side that has no line in the block — it removed them, or never had them — falls back to the history of the file, and says so. Outside a change, the panel shows the file. Reading it changes nothing, and stays open to you while the model works or a proposal waits.
 
 ### Asking a model
 
@@ -171,13 +190,13 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `history` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning` `history`
 
-`copy` is the key that opens the copy menu; pressed twice it still copies the line, wherever you put it. The keys inside a menu — those of `s`, `b` and `y` — do not move.
+`copy` is the key that opens the copy menu; pressed twice it still copies the line, wherever you put it. The keys inside a menu — those of `s`, `b` and `y` — and inside the history panel do not move.
 
 An action you move leaves its own key free, and that key then does nothing; two actions swapping their keys both work. The arrows, `Enter`, `Esc`, `Tab`, the digits of the levels and `Ctrl+S` stay where they are, and in the insert mode of `gitmerge` nothing is moved: the keys are typed. Beware of the control keys a terminal cannot tell apart: `ctrl+h` is `backspace`, `ctrl+i` is `tab`, `ctrl+m` is `enter`, and `ctrl+[` is `esc`. The help panel and the message line keep the original keys.
 

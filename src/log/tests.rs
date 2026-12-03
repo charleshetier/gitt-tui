@@ -2137,3 +2137,87 @@ fn a_click_selects_and_enter_opens() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `L` : l'historique du fichier qu'on regarde, par-dessus la vue. Sur un
+/// diff, celui des seules lignes du changement à l'écran ; `Entrée` mène au
+/// commit, avec le fichier ouvert.
+#[test]
+fn the_history_of_a_file_opens_over_the_view() {
+    use crate::kit::history::Scope;
+    let dir = make_repo("history");
+    let files_ready = |app: &App| app.pane.as_ref().is_some_and(|pane| matches!(pane.files, FilesState::Ready(_)));
+    let diff_read = |app: &App| app.pane.as_ref().is_some_and(|pane| pane.diff.as_ref().is_some_and(|diff| diff.done));
+    let history_read = |app: &App| app.history.as_ref().is_some_and(|history| !history.loading());
+    let subjects = |app: &App| -> Vec<String> {
+        let sections = app.history.as_ref().unwrap().sections().unwrap();
+        sections.iter().flat_map(|section| &section.commits).map(|commit| commit.subject().to_string()).collect()
+    };
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+
+    // Dans le graphe, aucun fichier n'est désigné.
+    press(&mut app, "L");
+    assert!(app.history.is_none());
+    assert_eq!(app.flash(), Some("Select a file first: L shows its history"));
+
+    // Depuis la liste des fichiers : l'histoire du fichier, jusqu'à ce commit.
+    press(&mut app, "jj\n");
+    wait(&mut app, "fichiers", files_ready);
+    press(&mut app, "L");
+    assert!(app.busy());
+    wait(&mut app, "histoire", history_read);
+    assert_eq!(subjects(&app), ["Travail sur la branche", "Squelette initial"]);
+    let shown = screen(&mut app, 120, 20);
+    for part in ["─ History · a.txt ─", "Travail sur la branche", "+DEUX", "Enter goes there"] {
+        assert!(shown.contains(part), "« {part} » manque :\n{shown}");
+    }
+    assert!(!shown.contains("Tab file / block"), "sans diff ouvert, pas de bloc : {shown}");
+    // Les touches sont au panneau : `q` le referme sans quitter ni remonter.
+    press(&mut app, "q");
+    assert!(app.history.is_none() && !app.should_quit && app.depth() == 2);
+
+    // Sur le diff : les lignes du premier changement à l'écran.
+    press(&mut app, "\n");
+    wait(&mut app, "diff", diff_read);
+    press(&mut app, "L");
+    wait(&mut app, "histoire", history_read);
+    let history = app.history.as_ref().unwrap();
+    assert_eq!((history.scope, history.has_block()), (Scope::Block, true));
+    assert_eq!(subjects(&app), ["Travail sur la branche", "Squelette initial"]);
+    assert_eq!(history.current().unwrap().patch, ["@@ -2,1 +2,1 @@", "-deux", "+DEUX"]);
+    assert!(screen(&mut app, 120, 20).contains("─ History · a.txt · this block ─"));
+
+    // `Entrée` sur un commit : on y va dans le graphe, et le fichier s'y ouvre.
+    press(&mut app, "j\n");
+    assert!(app.history.is_none());
+    wait(&mut app, "le commit et son fichier", |app| app.depth() == 3);
+    let pane = app.pane.as_ref().unwrap();
+    assert_eq!((app.selected, pane.oid), (3, app.store.oid(3)));
+    assert_eq!(app.copy_target().as_deref(), Some("a.txt"));
+    drop(app);
+
+    // `gitchange` : ce qui n'est pas commité part de HEAD, et `Entrée` agrandit.
+    std::fs::write(dir.join("a.txt"), "un\nDEUX encore\ntrois\nquatre\n").unwrap();
+    std::fs::write(dir.join("neuf.txt"), "jamais commité\n").unwrap();
+    let mut app = App::open(Repo::open(&dir).unwrap(), true, Tool::Changes).unwrap();
+    wait(&mut app, "fichiers", files_ready);
+    press(&mut app, "\n");
+    wait(&mut app, "diff", diff_read);
+    press(&mut app, "L");
+    wait(&mut app, "histoire", history_read);
+    // La ligne 2 de HEAD : le commit qui l'a criée, et celui qui l'a écrite.
+    assert_eq!(subjects(&app), ["Travail sur la branche", "Squelette initial"]);
+    assert!(screen(&mut app, 120, 20).contains("Enter widens"));
+    let depth = app.depth();
+    press(&mut app, "\n");
+    assert!(app.history.as_ref().is_some_and(|history| history.zoom) && app.depth() == depth);
+    press(&mut app, "L");
+    assert!(app.history.is_none(), "L le referme, agrandi ou non");
+    // Un fichier que git ne suit pas encore n'a pas d'histoire, et le dit.
+    press(&mut app, "qjL");
+    wait(&mut app, "histoire", history_read);
+    assert!(screen(&mut app, 120, 20).contains("No commit touches this file yet"));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

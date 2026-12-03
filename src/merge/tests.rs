@@ -1245,3 +1245,112 @@ fn y_names_what_it_copies() {
     press(&mut app, "y>");
     assert_eq!(app.clipboard.taken(), Some(ours));
 }
+
+/// Une fusion arrêtée sur un conflit dont chaque côté a une histoire : deux
+/// commits de chaque côté touchent `a.txt`, un seul le bloc en conflit.
+fn make_history(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gitmerge-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let commit = |text: &str, message: &str| {
+        std::fs::write(dir.join("a.txt"), text).unwrap();
+        assert!(git(&dir, &["add", "-A"]) && git(&dir, &["commit", "-q", "-m", message]), "{message}");
+    };
+    assert!(git(&dir, &["init", "-q", "-b", "main"]));
+    commit(BASE, "Base");
+    assert!(git(&dir, &["checkout", "-q", "-b", "feature"]));
+    commit(&BASE.replace("two", "TWO theirs"), "feat: theirs shout the second line\n\nThe readers at the back asked for it.");
+    commit(&BASE.replace("two", "TWO theirs").replace("eight", "eight\nnine"), "feat: theirs add a ninth line");
+    assert!(git(&dir, &["checkout", "-q", "main"]));
+    commit(&BASE.replace("six", "SIX"), "fix: ours raise the sixth line");
+    commit(&BASE.replace("six", "SIX").replace("two", "TWO ours"), "feat: ours shout the second line");
+    assert!(!git(&dir, &["merge", "feature"]), "la fusion doit s'arrêter sur un conflit");
+    dir
+}
+
+/// Attend que l'historique soit lu.
+fn wait_history(app: &mut App) {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.history.as_ref().is_some_and(|history| history.loading()) {
+        app.tick();
+        assert!(std::time::Instant::now() < limit, "git ne répond pas");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `L` : ce que chaque côté a fait du bloc en conflit depuis l'ancêtre commun,
+/// puis du fichier entier avec `Tab`. Le panneau se lit sans rien déplacer.
+#[test]
+fn the_history_of_a_conflict_shows_both_sides() {
+    let dir = make_history("history");
+    let mut app = open(&dir);
+    press(&mut app, "n");
+    let (before, row) = (text(&app), app.sheet().unwrap().row);
+    press(&mut app, "L");
+    assert!(app.busy(), "la lecture de git tient l'écran en éveil");
+    wait_history(&mut app);
+    let subjects = |app: &App| -> Vec<Vec<String>> {
+        let sections = app.history.as_ref().unwrap().sections().unwrap();
+        sections.iter().map(|section| section.commits.iter().map(|commit| commit.subject().to_string()).collect()).collect()
+    };
+    // Le bloc : un commit de chaque côté, ceux qui ont écrit ces lignes.
+    assert_eq!(subjects(&app), [vec!["feat: ours shout the second line"], vec!["feat: theirs shout the second line"]]);
+    let shown = screen(&mut app, 120, 20);
+    for part in ["─ History · a.txt · this block ─", "Ours · main · 1 commit", "Theirs · feature · 1 commit", "-two", "+TWO ours", "Enter widens"] {
+        assert!(shown.contains(part), "« {part} » manque :\n{shown}");
+    }
+
+    // Les touches sont au panneau : le curseur et le résultat ne bougent pas.
+    press(&mut app, "j");
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("The readers at the back asked for it.") && shown.contains("+TWO theirs"), "{shown}");
+    press(&mut app, ">ddx");
+    assert_eq!((text(&app), app.sheet().unwrap().row), (before.clone(), row));
+    // `y` y copie, avec les lettres de gitlog.
+    press(&mut app, "ys");
+    assert_eq!(app.clipboard.taken().as_deref(), Some("feat: theirs shout the second line"));
+
+    // `Tab` élargit au fichier : tout ce que chaque côté en a fait.
+    key(&mut app, KeyCode::Tab);
+    wait_history(&mut app);
+    assert_eq!(
+        subjects(&app),
+        [
+            vec!["feat: ours shout the second line", "fix: ours raise the sixth line"],
+            vec!["feat: theirs add a ninth line", "feat: theirs shout the second line"]
+        ]
+    );
+    assert!(screen(&mut app, 120, 20).contains("─ History · a.txt · the file ─"));
+    // La molette fait défiler le détail, un clic choisit un commit.
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    let wheel = MouseEvent { kind: MouseEventKind::ScrollDown, column: 60, row: 8, modifiers: KeyModifiers::NONE };
+    assert!(matches!(crate::merge::keys::on_mouse(&app, wheel), Some(Action::HistoryScroll(delta)) if delta > 0));
+    // `Échap` referme, et l'on retrouve sa place.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.history.is_none());
+    assert_eq!((text(&app), app.sheet().unwrap().row), (before, row));
+
+    // Hors d'un changement : l'historique du fichier, sans portée entre quoi passer.
+    press(&mut app, "ggL");
+    wait_history(&mut app);
+    let history = app.history.as_ref().unwrap();
+    assert!(!history.has_block());
+    assert_eq!(subjects(&app)[0].len(), 2);
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("─ History · a.txt ─") && !shown.contains("Tab file / block"), "{shown}");
+    press(&mut app, "L");
+    assert!(app.history.is_none(), "L le referme aussi");
+
+    // Un bloc que seul leur côté a changé : le nôtre n'en a aucune ligne.
+    press(&mut app, "GL");
+    wait_history(&mut app);
+    let sections = app.history.as_ref().unwrap().sections().unwrap();
+    assert_eq!(sections[1].commits.iter().map(|commit| commit.subject()).collect::<Vec<_>>(), ["feat: theirs add a ninth line"]);
+    assert!(sections[0].note.as_deref().is_some_and(|note| note.starts_with("No line of the block on this side")), "{:?}", sections[0].note);
+    // Pendant que le modèle travaille, lire l'historique reste permis.
+    key(&mut app, KeyCode::Esc);
+    let seg = app.sheet().unwrap().pos().seg;
+    app.waiting_on(seg);
+    press(&mut app, "L");
+    assert!(app.history.is_some());
+}

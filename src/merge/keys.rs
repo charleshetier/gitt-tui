@@ -96,6 +96,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("propose-with-a-note", "alt+n"),
     ("propose-all-with-a-note", "alt+N"),
     ("reasoning", "alt+r"),
+    ("history", "L"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -119,6 +120,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             KeyCode::Esc => Action::PromptCancel,
             _ => return None,
         });
+    }
+    // L'historique est ouvert : toutes les touches sont à lui.
+    if app.history.is_some() {
+        return Some(Action::HistoryKey(key));
     }
     // Le journal du modèle est ouvert : il retient les touches, comme l'aide.
     if app.trace.is_some() {
@@ -256,6 +261,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('S') => Action::Stage,
         KeyCode::Char('R') => Action::Reload,
         KeyCode::Char('z') => Action::Wrap,
+        KeyCode::Char('L') => Action::History,
         KeyCode::Char('/') => Action::Find,
         KeyCode::Char('v') => Action::Pick { lines: false },
         KeyCode::Char('V') => Action::Pick { lines: true },
@@ -266,6 +272,16 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
 pub fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
     if app.help || app.confirm.is_some() || app.prompt.is_some() {
         return None;
+    }
+    // L'historique ouvert : la molette fait défiler son détail, un clic y
+    // choisit un commit.
+    if app.history.is_some() {
+        return match mouse.kind {
+            MouseEventKind::ScrollUp => Some(Action::HistoryScroll(-WHEEL)),
+            MouseEventKind::ScrollDown => Some(Action::HistoryScroll(WHEEL)),
+            MouseEventKind::Down(MouseButton::Left) => Some(Action::HistoryClick(mouse.column, mouse.row)),
+            _ => None,
+        };
     }
     match mouse.kind {
         MouseEventKind::ScrollUp => Some(Action::Scroll(-WHEEL)),

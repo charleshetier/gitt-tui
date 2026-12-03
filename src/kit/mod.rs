@@ -4,6 +4,7 @@ pub mod config;
 pub mod edit;
 pub mod find;
 pub mod git;
+pub mod history;
 pub mod notice;
 pub mod paint;
 pub mod syntax;

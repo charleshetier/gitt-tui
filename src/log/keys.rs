@@ -63,12 +63,18 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("root", "r"),
     ("copy", "y"),
     ("select-lines", "V"),
+    ("history", "L"),
     ("next", "n"),
     ("previous", "N"),
     ("help", "?"),
 ];
 
 pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
+    // L'historique est ouvert : toutes les touches sont à lui, sauf celle qui quitte.
+    if app.history.is_some() && !app.help {
+        let quits = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        return Some(if quits { Action::Quit } else { Action::HistoryKey(key) });
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         // Coller se tient sous la même touche que partout ailleurs.
         if key.code == KeyCode::Char('v') && app.prompt.is_some() && !app.help {
@@ -132,6 +138,7 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
         KeyCode::Left | KeyCode::Char('h') => Action::Horizontal(-4),
         KeyCode::Right | KeyCode::Char('l') => Action::Horizontal(4),
         KeyCode::Char('H') => Action::GotoHead,
+        KeyCode::Char('L') => Action::History,
         KeyCode::Char('z') => Action::ToggleWrap,
         KeyCode::Char('b') => Action::BranchMenu,
         KeyCode::Char('s') => Action::Search,
@@ -155,6 +162,16 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
 pub(crate) fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
     let hit = &app.hit;
     let pos = Position::new(mouse.column, mouse.row);
+    // L'historique ouvert : la molette fait défiler son détail, un clic y
+    // choisit un commit.
+    if app.history.is_some() && !app.help {
+        return match mouse.kind {
+            MouseEventKind::ScrollUp => Some(Action::HistoryScroll(-3)),
+            MouseEventKind::ScrollDown => Some(Action::HistoryScroll(3)),
+            MouseEventKind::Down(MouseButton::Left) => Some(Action::HistoryClick(mouse.column, mouse.row)),
+            _ => None,
+        };
+    }
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             // Un clic referme le panneau des raccourcis.

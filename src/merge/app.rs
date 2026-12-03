@@ -1,7 +1,10 @@
 //! État de `gitmerge` : les fichiers en conflit, celui qu'on règle, le curseur
 //! dans son résultat, et ce que chaque action y change.
 
+use std::ops::Range;
+
 use anyhow::Result;
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
 
 use crate::ai::brief::{self, Block, Conflict};
@@ -9,6 +12,7 @@ use crate::ai::{self, Ask, Journal, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
 use crate::kit::git::Repo;
+use crate::kit::history::{self, History, Outcome};
 use crate::kit::notice::{Clipboard, Copied, Flash};
 use crate::kit::syntax::Tinter;
 use crate::merge::git::{self, Incoming, Unmerged, Versions};
@@ -276,6 +280,13 @@ pub enum Confirm {
 pub enum Action {
     /// `q`, `Ctrl+C` : quitter, après confirmation s'il reste des résultats non écrits.
     Quit,
+    /// `L` : l'historique du bloc sous le curseur, ou du fichier.
+    History,
+    /// Le panneau de l'historique est ouvert : les touches, la molette et les
+    /// clics sont à lui.
+    HistoryKey(KeyEvent),
+    HistoryScroll(isize),
+    HistoryClick(u16, u16),
     /// `Esc` : fermer l'aide, annuler une question, retirer une recherche.
     Back,
     Help,
@@ -500,6 +511,8 @@ pub struct App {
     /// lecture à l'écran, ou celle de la demande en cours.
     pub journal: Option<Journal>,
     pub trace: Option<Trace>,
+    /// L'historique du fichier ou du bloc, ouvert par `L`.
+    pub history: Option<History>,
     /// Demande au modèle en cours, et proposition à l'examen.
     pub pending: Option<Pending>,
     pub review: Option<Review>,
@@ -536,6 +549,7 @@ impl App {
             note_all: false,
             journal: None,
             trace: None,
+            history: None,
             pending: None,
             review: None,
             before_find: None,
@@ -561,6 +575,9 @@ impl App {
 
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.flash.expire();
+        if let Some(history) = &mut self.history {
+            dirty |= history.poll();
+        }
         // La demande au modèle avance dans son fil : on regarde où elle en est,
         // sans jamais attendre.
         if let Some(pending) = &mut self.pending {
@@ -587,7 +604,7 @@ impl App {
     }
 
     pub fn busy(&self) -> bool {
-        self.flash.is_shown() || self.pending.is_some()
+        self.flash.is_shown() || self.pending.is_some() || self.history.as_ref().is_some_and(History::loading)
     }
 
     pub fn file(&self) -> Option<&File> {
@@ -657,6 +674,24 @@ impl App {
         // résultat d'avant à chaque idée essayée, et une retouche s'y perdrait.
         if self.review.is_some() && Self::changes(&action) && !matches!(action, Action::Accept) {
             self.flash.set("Decide on the proposal first: Enter keeps it, Esc refuses it");
+            return;
+        }
+        // L'historique ouvert retient tout : on le lit, on y copie, on le referme.
+        // `Ctrl+C` le referme et quitte, comme partout.
+        if matches!(action, Action::Quit) {
+            self.history = None;
+        }
+        if let Some(history) = &mut self.history {
+            match action {
+                Action::HistoryKey(key) => match history.key(key, &mut self.clipboard) {
+                    Outcome::Close => self.history = None,
+                    Outcome::Said(told) => self.flash.set(told),
+                    Outcome::Open(_) | Outcome::Stay => {}
+                },
+                Action::HistoryScroll(delta) => history.scroll_by(delta),
+                Action::HistoryClick(column, row) => history.click(column, row),
+                _ => {}
+            }
             return;
         }
         // Une question attend sa réponse : toute autre touche l'annule.
@@ -733,6 +768,8 @@ impl App {
                 true => self.open_note(all),
                 false => self.propose(all, None),
             },
+            Action::History => self.open_history(),
+            Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => {}
             Action::Trace => match (self.trace.take(), self.shown_journal().is_some()) {
                 (Some(_), _) => {}
                 (None, true) => self.trace = Some(Trace::default()),
@@ -971,6 +1008,29 @@ impl App {
         if let Some(said) = said {
             self.flash.set(said);
         }
+    }
+
+    /// `L` : ce que chaque côté a fait du bloc sous le curseur depuis l'ancêtre
+    /// commun, ou du fichier quand le curseur n'est sur aucun changement. C'est
+    /// le contexte d'une décision : qui a changé quoi, et pourquoi.
+    fn open_history(&mut self) {
+        let Some(path) = self.file().map(|file| file.entry.path.clone()) else {
+            return self.flash.set("No file to read the history of");
+        };
+        // Les lignes du bloc de chaque côté, comptées de 1 dans sa version du
+        // fichier. Un côté qui n'en a aucune n'a que l'historique du fichier.
+        let block = self.sheet().and_then(|sheet| sheet.doc.segs.get(sheet.pos().seg)).filter(|segment| segment.kind != Kind::Equal);
+        let lines = |range: &Range<usize>| (!range.is_empty()).then_some((range.start + 1, range.end));
+        let (left, right) = block.map_or((None, None), |segment| (lines(&segment.left), lines(&segment.right)));
+        let sides = match self.incoming.head {
+            // Rien ne désigne ce qui arrive — un `stash pop` : il reste notre histoire.
+            "" => vec![history::Side { title: "History".to_string(), tip: "HEAD".to_string(), since: None, lines: left }],
+            theirs => vec![
+                history::Side { title: format!("Ours · {}", self.ours), tip: "HEAD".to_string(), since: Some(theirs.to_string()), lines: left },
+                history::Side { title: format!("Theirs · {}", self.incoming.name), tip: theirs.to_string(), since: Some("HEAD".to_string()), lines: right },
+            ],
+        };
+        self.history = Some(History::open(&self.repo.root, &path, sides, false));
     }
 
     /// Les lignes d'un côté pour le bloc sous le curseur ; `None` hors d'un

@@ -8,9 +8,10 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::kit::edit::{self, Mode};
+use crate::kit::history;
 use crate::kit::paint::{
     ACCENT, DIM, FIND_BG, FIND_CURRENT_BG, MIN_WRAP, PANEL_BG, SEL_BG, SELECT_BG, SYNTAX_TONES, TONES, VOID_BG, draw_find_bar,
-    MenuRow, draw_flash, draw_help, draw_panel, draw_repo_title, draw_rows, find_status, mark_span, put, put_right, put_tinted, tail, width,
+    MenuRow, draw_flash, draw_help, draw_panel, draw_repo_title, draw_rows, find_status, mark_span, now_secs, put, put_right, put_tinted, tail, width,
 };
 use crate::kit::syntax::Tint;
 use crate::ai::{Entry, Journal};
@@ -158,10 +159,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         };
         app.trace = Some(Trace { back });
     }
+    if let Some(history) = &mut app.history {
+        history::draw(buf, area, history, now_secs());
+    }
     // Le curseur du terminal se pose en dernier, et seulement quand rien ne
     // recouvre le document : sinon le terminal n'en montre aucun.
-    let busy =
-        app.help || app.confirm.is_some() || app.prompt.is_some() || app.trace.is_some() || app.review.as_ref().is_some_and(|review| review.explain);
+    let covered = app.trace.is_some() || app.history.is_some();
+    let busy = app.help || app.confirm.is_some() || app.prompt.is_some() || covered || app.review.as_ref().is_some_and(|review| review.explain);
     if let Some(at) = caret.filter(|_| !busy) {
         frame.set_cursor_position(at);
     }
@@ -939,7 +943,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("← →  h l", "Move in the line; 0 $ ^ its ends; w b e by word, or a click"),
     ("n N  } {", "Next / previous conflict · change; matches during a search"),
     ("Tab", "Next conflicted file; Shift+Tab: previous"),
-    ("/", "Search the result; Esc leaves the search"),
+    ("/  L", "Search the result · history of the block, or of the file"),
     ("", ""),
     ("", "Merge"),
     ("> <", "Take ours / theirs, or click » «; the other then adds up"),

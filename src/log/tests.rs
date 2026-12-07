@@ -1705,9 +1705,10 @@ fn commit_styles_link_the_commits() {
         screen(app, 110, 12).lines().skip(2).take(4).map(|l| l[..l.find(' ').map_or(0, |_| 12)].to_string()).collect()
     };
 
-    // Par défaut : une puce par commit.
+    // Par défaut : une puce par commit. Dans la marge, le chevron du merge :
+    // le commit de main qui le suit peut se ranger derrière lui.
     assert_eq!(app.node_style, NodeStyle::Dots);
-    assert!(graph(&mut app)[0].starts_with(" ◉─╮"));
+    assert!(graph(&mut app)[0].starts_with("\u{f107}◉─╮"));
 
     // Chaque colonne active porte un fond d'une cellule, pas l'intervalle entre deux colonnes.
     let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
@@ -1726,14 +1727,14 @@ fn commit_styles_link_the_commits() {
     assert_eq!(app.node_style, NodeStyle::Rail);
     let rail = graph(&mut app);
     println!("{rail:#?}");
-    assert!(rail[0].starts_with(" ╭◉╮"), "{}", rail[0]);
+    assert!(rail[0].starts_with("\u{f107}╭◉╮"), "{}", rail[0]);
     assert!(rail[1].starts_with(" ├●│"), "{}", rail[1]);
     assert!(rail[2].starts_with(" │ ├●"), "{}", rail[2]);
     assert!(rail[3].starts_with(" ╰●╯"), "{}", rail[3]);
 
     app.apply(Action::CycleNodes);
     assert_eq!(app.node_style, NodeStyle::Dots);
-    assert!(graph(&mut app)[0].starts_with(" ◉─╮"));
+    assert!(graph(&mut app)[0].starts_with("\u{f107}◉─╮"));
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1755,7 +1756,7 @@ fn head_stands_out_in_the_graph() {
     // La branche courante : puce pleine cerclée, étiquette « HEAD → nom ».
     let view = screen(&mut app, 110, 12);
     let lines: Vec<&str> = view.lines().collect();
-    assert!(lines[2].starts_with(" ◉─╮") && lines[2].contains("◀ HEAD → main  Merge"), "{view}");
+    assert!(lines[2].starts_with("▾◉─╮") && lines[2].contains("◀ HEAD → main  Merge"), "{view}");
     assert_eq!(view.matches('◉').count(), 1, "{view}");
     assert!(lines[4].contains("◀ feature  Travail"), "{view}");
 
@@ -2217,6 +2218,445 @@ fn the_history_of_a_file_opens_over_the_view() {
     press(&mut app, "qjL");
     wait(&mut app, "histoire", history_read);
     assert!(screen(&mut app, 120, 20).contains("No commit touches this file yet"));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dépôt à trois branches, daté commit par commit pour que l'ordre du graphe
+/// ne doive rien à l'horloge :
+///
+/// ```text
+/// ▾◉     main          Tidy the build
+///  ●                   Bump version
+/// ▾│ ●   feature/lint  Lint: report
+///  │ ●                 Lint: use the parser
+/// ▾├─●                 Merge main into feature/lint
+/// ▾●─┼─╮               Merge feature/parser
+///  ● │ │               Reader: buffer size
+///  │ ● │               Lint: config file
+/// ▾│ │ ● feature/parser Parser: recover from errors
+///  │ │ ●               Parser: tests
+///  ● │ │               Docs: usage
+///  │ ● │               Lint: rules
+///  │ │ ●               Parser: errors
+///  ●─╯ │               Fix the reader on empty files
+///  │   ●               Parser: grammar
+///  │   ●               Parser: tokens
+/// ▾●───╯ v0.1.0        Add the reader
+///  ●                   Initial skeleton
+/// ```
+fn make_branchy_repo(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gitlog-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    let clock = std::cell::Cell::new(1_700_000_000u64);
+    let dated = |args: &[&str]| {
+        clock.set(clock.get() + 60);
+        let date = format!("{} +0000", clock.get());
+        let status = Command::new("git")
+            .current_dir(&dir)
+            .args(["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .envs([("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)])
+            .output()
+            .expect("git doit être dans le PATH");
+        assert!(status.status.success(), "git {args:?} : {}", String::from_utf8_lossy(&status.stderr));
+    };
+    let commit = |subject: &str| dated(&["commit", "-q", "--allow-empty", "-m", subject]);
+    let merge = |subject: &str, branch: &str| dated(&["merge", "-q", "--no-ff", "-m", subject, branch]);
+    let checkout = |args: &[&str]| git(&dir, &[&["checkout", "-q"], args].concat());
+
+    commit("Initial skeleton");
+    commit("Add the reader");
+    git(&dir, &["tag", "v0.1.0"]);
+    checkout(&["-b", "feature/parser"]);
+    commit("Parser: tokens");
+    commit("Parser: grammar");
+    checkout(&["main"]);
+    commit("Fix the reader on empty files");
+    checkout(&["feature/parser"]);
+    commit("Parser: errors");
+    checkout(&["-b", "feature/lint", "main"]);
+    commit("Lint: rules");
+    checkout(&["main"]);
+    commit("Docs: usage");
+    checkout(&["feature/parser"]);
+    commit("Parser: tests");
+    commit("Parser: recover from errors");
+    checkout(&["feature/lint"]);
+    commit("Lint: config file");
+    checkout(&["main"]);
+    commit("Reader: buffer size");
+    merge("Merge feature/parser", "feature/parser");
+    checkout(&["feature/lint"]);
+    merge("Merge main into feature/lint", "main");
+    commit("Lint: use the parser");
+    commit("Lint: report");
+    checkout(&["main"]);
+    commit("Bump version");
+    commit("Tidy the build");
+    dir
+}
+
+/// Ligne du graphe d'un commit, par son libellé.
+fn row_of(app: &mut App, subject: &str) -> usize {
+    (0..app.store.len()).find(|row| app.meta(*row).subject == subject).unwrap_or_else(|| panic!("{subject} est dans le graphe"))
+}
+
+/// Libellé du commit sous le curseur.
+fn here(app: &mut App) -> String {
+    app.meta(app.selected).subject
+}
+
+/// Amène le curseur sur un commit montré, au clavier.
+fn go_to(app: &mut App, subject: &str) {
+    let row = row_of(app, subject);
+    app.apply(Action::Top);
+    while app.selected < row {
+        let before = app.selected;
+        press(app, "j");
+        assert_ne!(app.selected, before, "{subject} est caché, ou hors du graphe");
+    }
+    assert_eq!(app.selected, row, "{subject} est caché");
+}
+
+/// `c` replie la branche sous le curseur derrière son premier commit, et la
+/// déplie ; le chevron de la marge fait de même à la souris. Ce qui tient le
+/// graphe — un merge, un point de départ, une étiquette — reste à l'écran.
+#[test]
+fn a_branch_collapses_behind_its_first_commit() {
+    let dir = make_branchy_repo("fold");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    let view = screen(&mut app, 100, 24);
+    let line = |view: &str, subject: &str| view.lines().find(|line| line.contains(subject)).map(str::to_string);
+
+    // Un chevron en marge de chaque commit d'où un repli peut partir.
+    assert!(line(&view, "Parser: recover").unwrap().starts_with("▾│ │ ● "), "{view}");
+    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▾●─┼─╮"), "{view}");
+    assert!(line(&view, "Parser: tests").unwrap().starts_with(" │ │ ● "), "{view}");
+    // Le trait d'un merge qui ne fait que croiser une branche ne l'y attache
+    // pas : les commits de `lint` sous son merge peuvent se ranger derrière lui.
+    assert!(line(&view, "Merge main into feature/lint").unwrap().starts_with("▾├─●"), "{view}");
+    assert!(line(&view, "Lint: config file").unwrap().starts_with(" │ ● │"), "{view}");
+    // La branche part de ce commit, et s'arrête sur lui : rien ne s'y range.
+    assert!(line(&view, "Fix the reader").unwrap().starts_with(" ●─╯"), "{view}");
+    assert!(!view.contains('⊕') && !view.contains("collapsed"), "{view}");
+
+    // Depuis le milieu de la branche : elle se replie en entier, le curseur
+    // passe au commit qui la tient.
+    go_to(&mut app, "Parser: errors");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("4 commits collapsed"));
+    assert_eq!(here(&mut app), "Parser: recover from errors");
+    let view = screen(&mut app, 100, 24);
+    // Le chevron fermé, la puce du repli, la pastille, et l'en-tête qui compte.
+    let head = line(&view, "Parser: recover").unwrap();
+    assert!(head.starts_with("▸│ │ ⊕ ") && head.contains("◀ feature/parser   +4  Parser: recover"), "{view}");
+    assert!(view.lines().next().unwrap().contains("· 4 commits collapsed"), "{view}");
+    for hidden in ["Parser: tests", "Parser: errors", "Parser: grammar", "Parser: tokens"] {
+        assert!(!view.contains(hidden), "{hidden} est replié\n{view}");
+    }
+    // Les lignes des branches parallèles ne bougent pas : celle du repli les
+    // longe en pointillé, jusqu'au commit d'où elle est partie.
+    assert!(line(&view, "Docs: usage").unwrap().starts_with(" ● │ ┆"), "{view}");
+    assert!(line(&view, "Lint: rules").unwrap().starts_with(" │ ● ┆"), "{view}");
+    assert!(line(&view, "Fix the reader").unwrap().starts_with(" ●─╯ ┆"), "{view}");
+    assert!(line(&view, "Add the reader").unwrap().starts_with("▾●───╯"), "{view}");
+
+    // Le curseur ne s'arrête que sur ce qu'on voit.
+    press(&mut app, "j");
+    assert_eq!(here(&mut app), "Docs: usage");
+    press(&mut app, "k");
+    assert_eq!(here(&mut app), "Parser: recover from errors");
+
+    // `c` sur le repli le défait.
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("4 commits expanded"));
+    let view = screen(&mut app, 100, 24);
+    assert!(view.contains("Parser: tokens") && !view.contains('⊕') && !view.contains('┆'), "{view}");
+
+    // Sur main, le merge garde les commits simples qui le suivent ; celui d'où
+    // part une branche reste, et rien ne se range derrière la pointe de `lint`
+    // au-delà de son merge.
+    go_to(&mut app, "Docs: usage");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("2 commits collapsed"));
+    assert_eq!(here(&mut app), "Merge feature/parser");
+    go_to(&mut app, "Lint: report");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("1 commit collapsed"));
+    let view = screen(&mut app, 100, 24);
+    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▸⊕─┼─╮") && view.contains(" +2  Merge feature/parser"), "{view}");
+    assert!(view.contains("Merge main into feature/lint") && view.contains("Fix the reader"), "{view}");
+    assert!(!view.contains("Reader: buffer size") && !view.contains("Lint: use the parser"), "{view}");
+    assert!(view.lines().next().unwrap().contains("· 3 commits collapsed"), "{view}");
+
+    // Une étiquette tient son commit à l'écran : rien à replier sous la racine,
+    // et le commit du tag ne se range pas derrière celui qui le précède.
+    go_to(&mut app, "Initial skeleton");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("1 commit collapsed"));
+    assert_eq!(here(&mut app), "Add the reader");
+    go_to(&mut app, "Fix the reader on empty files");
+    press(&mut app, "c");
+    assert!(app.flash().unwrap().starts_with("Nothing to collapse here"), "{:?}", app.flash());
+
+    // `C` défait tout.
+    press(&mut app, "C");
+    assert_eq!(app.flash(), Some("4 commits expanded"));
+    assert_eq!(app.folds.hidden_count(), 0);
+    press(&mut app, "C");
+    assert_eq!(app.flash(), Some("Nothing is collapsed"));
+
+    // À la souris : le chevron replie, le chevron ou la pastille déplient, et
+    // le curseur ne bouge pas tant que sa ligne reste à l'écran.
+    let click = |app: &mut App, column: u16, row: u16| {
+        let event = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE };
+        let action = keys::on_mouse(app, event).expect("le clic porte");
+        app.apply(action);
+    };
+    let screen_row = |view: &str, subject: &str| view.lines().position(|line| line.contains(subject)).unwrap() as u16;
+    app.apply(Action::Top);
+    let view = screen(&mut app, 100, 24);
+    let graph = app.hit.graph;
+    click(&mut app, graph.x, screen_row(&view, "Parser: recover"));
+    assert_eq!((app.folds.hidden_count(), app.selected), (4, 0));
+    // À côté du chevron, c'est le commit qu'on choisit.
+    click(&mut app, graph.x + 1, screen_row(&view, "Parser: recover"));
+    assert_eq!((app.folds.hidden_count(), here(&mut app).as_str()), (4, "Parser: recover from errors"));
+    let view = screen(&mut app, 100, 24);
+    let chip = view.lines().find(|line| line.contains(" +4 ")).unwrap();
+    let column = chip.chars().take_while(|c| *c != '+').count() as u16;
+    click(&mut app, column, screen_row(&view, "Parser: recover"));
+    assert_eq!(app.folds.hidden_count(), 0);
+
+    // Le détail ouvert suit : si son commit se range, c'est celui du repli qu'on lit.
+    go_to(&mut app, "Parser: tests");
+    press(&mut app, "\n");
+    let view = screen(&mut app, 120, 24);
+    let graph = app.hit.graph;
+    click(&mut app, graph.x, screen_row(&view, "Parser: recover"));
+    let head = row_of(&mut app, "Parser: recover from errors");
+    assert_eq!((app.selected, app.pane.as_ref().map(|pane| pane.oid)), (head, Some(app.store.oid(head))));
+    // Le détail ouvert, `c` attend qu'on revienne au graphe.
+    press(&mut app, "c");
+    assert_eq!((app.folds.hidden_count(), app.flash()), (4, Some("Back in the graph, c collapses a branch")));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `V` sélectionne des commits le long d'une branche : le curseur saute les
+/// lignes des branches parallèles. `c` replie la sélection, `y` copie ses hash.
+#[test]
+fn a_selection_follows_its_branch_and_collapses() {
+    let dir = make_branchy_repo("pick");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    screen(&mut app, 100, 24);
+
+    // Depuis le milieu de la branche : `j` passe au commit suivant de la même
+    // branche, par-dessus ceux de main et de lint que les dates y mêlent.
+    go_to(&mut app, "Parser: tests");
+    press(&mut app, "V");
+    assert!(app.flash().unwrap().starts_with("Selecting along the branch"));
+    press(&mut app, "j");
+    assert_eq!(here(&mut app), "Parser: errors");
+    press(&mut app, "j");
+    assert_eq!(here(&mut app), "Parser: grammar");
+    // Trois commits, sur six lignes du graphe : trois sont à d'autres branches.
+    assert_eq!(app.picked_commits().map(|(top, bottom, col)| (bottom - top + 1, col)), Some((6, 2)));
+
+    // Seuls les commits de la branche portent le fond de la sélection.
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let bg = |subject: &str| {
+        let y = (0..24).find(|y| (0..100).map(|x| buffer[(x, *y)].symbol()).collect::<String>().contains(subject)).unwrap();
+        buffer[(60, y)].bg
+    };
+    assert_eq!(bg("Parser: tests"), bg("Parser: errors"));
+    assert_eq!(bg("Parser: errors"), bg("Parser: grammar"));
+    assert_ne!(bg("Parser: errors"), bg("Docs: usage"));
+    assert_eq!(bg("Docs: usage"), bg("Lint: rules"));
+
+    // Au bout de la branche, la sélection y reste ; `G` et `g` vont à ses bouts.
+    press(&mut app, "jj");
+    assert_eq!(here(&mut app), "Parser: tokens");
+    assert_eq!(app.flash(), Some("The branch ends here, and the selection stays on it"));
+    press(&mut app, "g");
+    assert_eq!(here(&mut app), "Parser: recover from errors");
+    press(&mut app, "k");
+    assert_eq!(app.flash(), Some("The branch starts here, and the selection stays on it"));
+
+    // `y` copie les hash, du plus récent au plus ancien, et rend la main.
+    let hashes = ["Parser: recover from errors", "Parser: tests"].map(|subject| row_of(&mut app, subject)).map(|row| app.store.oid(row));
+    press(&mut app, "y");
+    assert_eq!(app.clipboard.taken(), Some(hashes.map(|oid| oid.to_hex()).join("\n")));
+    assert_eq!(app.picked_commits(), None);
+
+    // `c` replie la sélection derrière son premier commit, sans aller plus loin.
+    go_to(&mut app, "Parser: tests");
+    press(&mut app, "Vjj");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("2 commits collapsed"));
+    assert_eq!((here(&mut app).as_str(), app.picked_commits()), ("Parser: tests", None));
+    let view = screen(&mut app, 100, 24);
+    assert!(view.contains(" +2  Parser: tests") && view.contains("Parser: tokens") && !view.contains("Parser: grammar"), "{view}");
+
+    // Un seul commit ne se replie pas ; `Échap` abandonne la sélection.
+    go_to(&mut app, "Lint: report");
+    press(&mut app, "Vc");
+    assert!(app.flash().unwrap().starts_with("One commit selected"));
+    app.apply(Action::Back { quit: false });
+    assert_eq!((app.picked_commits(), app.flash(), app.should_quit), (None, Some("Selection dropped"), false));
+
+    // Sur main, de la racine au sommet : les commits que tient le graphe — le
+    // tag, le départ de la branche, le merge — coupent le repli et restent.
+    press(&mut app, "C");
+    app.apply(Action::Bottom);
+    press(&mut app, "V");
+    app.apply(Action::Top);
+    assert_eq!(here(&mut app), "Tidy the build");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("4 commits collapsed · 3 held by a label or another branch"));
+    let view = screen(&mut app, 100, 24);
+    for kept in ["Tidy the build", "Merge feature/parser", "Fix the reader", "Add the reader"] {
+        assert!(view.contains(kept), "{kept} reste\n{view}");
+    }
+    for hidden in ["Bump version", "Reader: buffer size", "Docs: usage", "Initial skeleton"] {
+        assert!(!view.contains(hidden), "{hidden} est replié\n{view}");
+    }
+    // Les autres branches n'ont pas bougé.
+    assert!(view.contains("Lint: rules") && view.contains("Parser: tokens"), "{view}");
+
+    // Un autre geste abandonne la sélection avant de faire ce qu'il fait.
+    press(&mut app, "C");
+    go_to(&mut app, "Parser: tests");
+    press(&mut app, "Vj");
+    press(&mut app, "H");
+    assert_eq!((app.picked_commits(), app.selected), (None, 0));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Les replis tiennent à leurs commits : ils se retrouvent quand l'historique
+/// est relu, s'effacent le temps d'une recherche, et se défont quand on se
+/// rend sur un commit qu'ils cachent.
+#[test]
+fn folds_outlive_a_refresh_and_a_search() {
+    let dir = make_branchy_repo("refold");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    screen(&mut app, 100, 24);
+    go_to(&mut app, "Parser: recover from errors");
+    press(&mut app, "c");
+    go_to(&mut app, "Docs: usage");
+    press(&mut app, "c");
+    assert_eq!(app.folds.hidden_count(), 6);
+
+    // `R` : un commit de plus sur main, et les deux replis sont toujours là.
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "Encore un"]);
+    press(&mut app, "R");
+    wait(&mut app, "relecture", |app| app.log_done);
+    let view = screen(&mut app, 100, 24);
+    assert!(view.contains("Encore un") && view.contains(" +4  Parser: recover") && view.contains(" +2  Merge feature/parser"), "{view}");
+    assert_eq!((app.folds.hidden_count(), here(&mut app).as_str()), (6, "Merge feature/parser"));
+
+    // Une recherche n'a pas de graphe : elle montre tout ce qu'elle trouve.
+    press(&mut app, "smParser:\n");
+    wait(&mut app, "recherche", |app| app.log_done && !app.stale);
+    let view = screen(&mut app, 100, 24);
+    assert!(view.contains("Parser: tokens") && !view.contains('⊕') && !view.contains("collapsed"), "{view}");
+    press(&mut app, "c");
+    assert_eq!(app.flash(), Some("Nothing to collapse in a search: it has no branches"));
+    // En la quittant sur un commit montré, les replis reviennent.
+    assert_eq!(here(&mut app), "Parser: recover from errors");
+    app.apply(Action::Back { quit: false });
+    wait(&mut app, "graphe", |app| app.log_done && !app.stale);
+    assert_eq!((app.folds.hidden_count(), here(&mut app).as_str()), (6, "Parser: recover from errors"));
+
+    // En la quittant sur un commit replié, son repli se défait : on y allait pour le voir.
+    press(&mut app, "smParser:\n");
+    wait(&mut app, "recherche", |app| app.log_done && !app.stale);
+    press(&mut app, "jj");
+    assert_eq!(here(&mut app), "Parser: errors");
+    app.apply(Action::Back { quit: false });
+    wait(&mut app, "graphe", |app| app.log_done && !app.stale);
+    assert_eq!((app.folds.hidden_count(), here(&mut app).as_str()), (2, "Parser: errors"));
+    let view = screen(&mut app, 100, 24);
+    assert!(view.contains("Parser: tokens") && view.contains(" +2  Merge feature/parser"), "{view}");
+
+    // Une branche écartée du graphe emporte son repli, et le ramène avec elle.
+    go_to(&mut app, "Lint: report");
+    press(&mut app, "c");
+    assert_eq!(app.folds.hidden_count(), 3);
+    press(&mut app, "bo");
+    wait(&mut app, "graphe", |app| app.log_done && !app.stale);
+    assert_eq!(app.folds.hidden_count(), 3);
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un repli plus long que ce qui est chargé s'étend à mesure que l'historique
+/// arrive, et l'écran qu'il vide fait venir la suite.
+#[test]
+fn a_fold_grows_with_the_history_being_read() {
+    let dir = std::env::temp_dir().join(format!("gitlog-test-longfold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    // Cinq mille commits à la suite, sans fichier : `git fast-import` les écrit d'un trait.
+    let mut stream = String::new();
+    for n in 1..=5000u32 {
+        let message = format!("Commit {n}");
+        stream.push_str(&format!("commit refs/heads/main\nmark :{n}\ncommitter Alice <alice@example.com> {} +0000\n", 1_700_000_000 + n));
+        stream.push_str(&format!("data {}\n{message}\n", message.len()));
+        if n > 1 {
+            stream.push_str(&format!("from :{}\n", n - 1));
+        }
+        stream.push('\n');
+    }
+    std::fs::write(dir.join("stream"), stream).unwrap();
+    let import = Command::new("git")
+        .current_dir(&dir)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::fs::File::open(dir.join("stream")).unwrap())
+        .output()
+        .unwrap();
+    assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
+    std::fs::remove_file(dir.join("stream")).unwrap();
+    git(&dir, &["tag", "milieu", "main~2500"]);
+
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "premières lignes", |app| app.store.len() > 100);
+    screen(&mut app, 100, 24);
+    press(&mut app, "c");
+    // Le tag tient son commit : le repli s'arrête au-dessus de lui, et il
+    // faut lire au-delà de l'avance ordinaire pour y arriver.
+    let start = Instant::now();
+    while app.folds.hidden_count() < 2499 {
+        app.tick();
+        screen(&mut app, 100, 24);
+        assert!(start.elapsed() < Duration::from_secs(120), "le repli s'étend : {} commits", app.folds.hidden_count());
+    }
+    let view = screen(&mut app, 100, 24);
+    let lines: Vec<&str> = view.lines().collect();
+    assert!(lines[2].starts_with("▸⊕") && lines[2].contains(" +2,499  Commit 5000"), "{view}");
+    assert!(lines[3].contains("◇ milieu") && lines[3].contains("Commit 2500") && lines[4].contains("Commit 2499"), "{view}");
+    assert_eq!(app.folds.hidden_count(), 2499);
+    // `G` : la fin de l'historique, par-dessus le repli, puis retour d'un pas.
+    press(&mut app, "G");
+    wait(&mut app, "fin", |app| app.log_done);
+    assert_eq!((app.selected, app.folds.hidden_count()), (4999, 2499));
+    press(&mut app, "g");
+    press(&mut app, "j");
+    assert_eq!(here(&mut app), "Commit 2500");
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

@@ -14,11 +14,12 @@ use crate::kit::git::output;
 use crate::kit::history::{self, History, Lines, Outcome};
 use crate::kit::notice::{Clipboard, Flash};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, SideBySide};
+use crate::log::fold::{Folds, Keeps};
 use crate::log::git::{
     self, DiffMsg, DiffWorker, FileReq, Filter, Head, Label, LogMsg, LogStream, Meta, MetaReader, RefKind, Repo, Revs,
     SearchKind,
 };
-use crate::log::graph::{GraphStore, Oid};
+use crate::log::graph::{GraphStore, Next, Oid};
 use crate::log::hierarchy::{self, BranchRow};
 
 /// Lignes gardées d'avance sous le bas de l'écran avant de laisser git en pause.
@@ -434,6 +435,9 @@ pub struct HitMap {
     pub graph: Rect,
     /// Ligne du graphe montrée par chaque rangée de l'écran : une ligne repliée en occupe plusieurs.
     pub graph_rows: Vec<usize>,
+    /// Chevrons de la marge et pastilles des replis : un clic replie ou déplie
+    /// la branche de cette ligne du graphe.
+    pub fold_marks: Vec<(Rect, usize)>,
     pub pane: Rect,
     pub files: Rect,
     pub file_top: usize,
@@ -456,6 +460,11 @@ fn file_paths(file: &FileEntry) -> Vec<String> {
     let mut paths = vec![file.path.clone()];
     paths.extend(file.old_path.clone());
     paths
+}
+
+/// « 1 commit », « 3 commits ».
+fn commits(count: usize) -> String {
+    if count == 1 { "1 commit".to_string() } else { format!("{count} commits") }
 }
 
 /// Recherche en cours de saisie.
@@ -536,8 +545,16 @@ pub enum Action {
     ClickCommit(usize),
     ClickFile(usize),
     ClickBranch(usize),
-    /// `V` dans un diff : prendre des lignes, pour les copier.
+    /// `V` : dans un diff, prendre des lignes pour les copier ; dans le graphe,
+    /// prendre des commits le long d'une branche.
     PickLines,
+    /// `c` : replie la branche sous le curseur, ou les commits sélectionnés ;
+    /// sur un repli, le défait.
+    ToggleFold,
+    /// `C` : défait tous les replis.
+    ExpandAll,
+    /// Clic sur un chevron ou sur la pastille d'un repli.
+    ClickFold(usize),
     /// `Ctrl+V` dans une saisie : y coller le presse-papiers.
     PromptPaste,
     /// `y` : copie ce qui est sélectionné, sinon ouvre le sous-menu de copie.
@@ -624,6 +641,15 @@ pub struct App {
     pub want_all: bool,
     pub selected: usize,
     pub top: usize,
+    /// Replis du graphe : les lignes qu'ils cachent se sautent partout.
+    pub folds: Folds,
+    /// Sélection de commits ouverte par `V` dans le graphe : la ligne d'où elle
+    /// part. Elle suit une branche jusqu'au curseur, sans les lignes des
+    /// branches parallèles.
+    pub pick_from: Option<usize>,
+    /// Ligne qui suit la dernière dessinée : avec des replis, l'écran va plus
+    /// loin dans l'historique que sa hauteur ne le dit.
+    pub shown_until: usize,
     /// Hauteurs visibles, renseignées par le rendu.
     pub graph_height: usize,
     pub pane_height: usize,
@@ -700,6 +726,9 @@ impl App {
             want_all: false,
             selected: 0,
             top: 0,
+            folds: Folds::default(),
+            pick_from: None,
+            shown_until: 0,
             graph_height: 0,
             pane_height: 0,
             pane: None,
@@ -803,7 +832,7 @@ impl App {
         if self.want_all {
             usize::MAX
         } else {
-            self.top + self.graph_height + LOOKAHEAD
+            (self.top + self.graph_height).max(self.shown_until) + LOOKAHEAD
         }
     }
 
@@ -817,8 +846,10 @@ impl App {
         if std::mem::take(&mut self.stale) {
             self.store = GraphStore::default();
             self.meta_cache.clear();
+            self.folds.clear_rows();
             self.selected = 0;
             self.top = 0;
+            self.shown_until = 0;
         }
     }
 
@@ -871,7 +902,9 @@ impl App {
             match log.rx.try_recv() {
                 Ok(LogMsg::Batch(batch)) => {
                     self.drop_stale();
+                    let from = self.store.len();
                     self.store.append(batch);
+                    self.refold(from);
                     changed = true;
                 }
                 Ok(LogMsg::Error(err)) => {
@@ -884,6 +917,8 @@ impl App {
                     self.drop_stale();
                     self.log_done = true;
                     self.log = None;
+                    // Un repli qui attendait la suite de sa branche n'attend plus.
+                    self.refold(self.store.len());
                     changed = true;
                 }
             }
@@ -899,7 +934,7 @@ impl App {
                 }
                 // Après un rafraîchissement, la ligne revient à la hauteur où elle était.
                 if let Some(offset) = self.keep_offset.take() {
-                    self.top = row.saturating_sub(offset);
+                    self.top = self.folds.step(row, -(offset as isize), self.store.len());
                 }
                 changed = true;
             } else if self.log_done {
@@ -918,7 +953,7 @@ impl App {
         }
         if self.goto_end && self.log_done {
             self.goto_end = false;
-            self.selected = self.store.len().saturating_sub(1);
+            self.selected = self.folds.visible_at_or_above(self.store.len().saturating_sub(1));
             self.ensure_visible();
             changed = true;
         }
@@ -993,17 +1028,194 @@ impl App {
         let height = self.graph_height.max(1);
         if self.selected < self.top {
             self.top = self.selected;
-        } else if self.selected >= self.top + height {
-            self.top = self.selected + 1 - height;
+        } else if self.folds.visible_between(self.top, self.selected) >= height {
+            self.top = self.folds.step(self.selected, 1 - height as isize, self.store.len());
         }
     }
 
-    /// Sélectionne une ligne et la place dans le tiers haut de l'écran.
+    /// Sélectionne une ligne et la place dans le tiers haut de l'écran. Un
+    /// repli qui la cachait se défait : on y allait pour la voir.
     fn show_row(&mut self, row: usize) {
+        self.folds.reveal(&self.store, row);
         self.selected = row;
-        if row < self.top || row >= self.top + self.graph_height.max(1) {
-            self.top = row.saturating_sub(self.graph_height / 3);
+        if row < self.top || self.folds.visible_between(self.top, row) >= self.graph_height.max(1) {
+            self.top = self.folds.step(row, -((self.graph_height / 3) as isize), self.store.len());
         }
+    }
+
+    /// Un commit qui porte une branche ou un tag montrés reste à l'écran : un
+    /// repli ne l'emporte pas. De même la ligne de ce qui n'est pas commité.
+    fn keeps_row(&self, row: usize) -> bool {
+        let oid = self.store.oid(row);
+        oid.is_worktree() || self.labels.get(&oid).is_some_and(|labels| labels.iter().any(|label| self.shows(label)))
+    }
+
+    /// Le commit de la ligne ouvrirait un repli : la marge lui donne un chevron.
+    pub fn foldable(&self, row: usize) -> bool {
+        self.filter.is_none() && self.folds.foldable(&self.store, row, &|row| self.keeps_row(row))
+    }
+
+    /// Agit sur les replis, avec le graphe et ce qui doit y rester visible.
+    fn with_folds<T>(&mut self, act: impl FnOnce(&mut Folds, &GraphStore, Keeps) -> T) -> T {
+        let mut folds = std::mem::take(&mut self.folds);
+        let out = act(&mut folds, &self.store, &|row| self.keeps_row(row));
+        self.folds = folds;
+        out
+    }
+
+    /// Des lignes sont arrivées à partir de `from` : les replis d'avant une
+    /// relecture s'y retrouvent, ceux qui attendaient la suite s'étendent.
+    fn refold(&mut self, from: usize) {
+        // Une recherche n'a pas de graphe : les replis attendent qu'il revienne.
+        if self.filter.is_some() || self.folds.is_empty() {
+            return;
+        }
+        let done = self.log_done;
+        self.with_folds(|folds, store, keeps| folds.resume(store, from, keeps, done));
+    }
+
+    /// Après un repli : le curseur et le haut de la vue restent sur des lignes
+    /// montrées. Le curseur caché passe au commit qui tient le repli, et le
+    /// détail ouvert le suit, comme après un clic.
+    fn settle(&mut self) {
+        if self.folds.is_hidden(self.selected) {
+            let head = self.folds.holder(&self.store, self.selected);
+            self.selected = head.unwrap_or_else(|| self.folds.visible_at_or_above(self.selected));
+            if self.pane.is_some() {
+                self.close_diff();
+                self.open_commit(self.selected);
+            }
+        }
+        self.top = self.folds.visible_at_or_above(self.top);
+        self.ensure_visible();
+    }
+
+    /// Replie la branche de la ligne, ou défait le repli qui y commence.
+    fn fold_at(&mut self, row: usize) {
+        if row >= self.store.len() {
+            return;
+        }
+        if self.folds.at(row).is_some() {
+            let count = self.folds.expand(&self.store, row);
+            self.ensure_visible();
+            return self.set_flash(format!("{} expanded", commits(count)));
+        }
+        let done = self.log_done;
+        let (_, hidden) = self.with_folds(|folds, store, keeps| folds.collapse_branch(store, row, keeps, done));
+        if hidden == 0 {
+            return self.set_flash("Nothing to collapse here: a label or another branch holds the next commit");
+        }
+        self.settle();
+        self.set_flash(format!("{} collapsed", commits(hidden)));
+    }
+
+    /// `c` : replie les commits sélectionnés, sinon la branche sous le curseur ;
+    /// sur un repli, le défait.
+    fn toggle_fold(&mut self) {
+        if self.pane.is_some() {
+            return self.set_flash("Back in the graph, c collapses a branch");
+        }
+        if self.filter.is_some() {
+            return self.set_flash("Nothing to collapse in a search: it has no branches");
+        }
+        let Some((top, bottom, _)) = self.picked_commits() else {
+            return self.fold_at(self.selected);
+        };
+        if top == bottom {
+            return self.set_flash("One commit selected: j k take more, then c collapses them");
+        }
+        self.pick_from = None;
+        let (hidden, kept) = self.with_folds(|folds, store, keeps| folds.collapse_range(store, top, bottom, keeps));
+        self.settle();
+        self.set_flash(match (hidden, kept) {
+            (0, _) => "Nothing to collapse: a label or another branch holds each of these commits".to_string(),
+            (hidden, 0) => format!("{} collapsed", commits(hidden)),
+            (hidden, kept) => format!("{} collapsed · {kept} held by a label or another branch", commits(hidden)),
+        });
+    }
+
+    /// `C` : défait tous les replis.
+    fn expand_all(&mut self) {
+        let count = self.folds.expand_all();
+        self.ensure_visible();
+        self.set_flash(match count {
+            0 => "Nothing is collapsed".to_string(),
+            count => format!("{} expanded", commits(count)),
+        });
+    }
+
+    /// Ce que les replis cachent, pour l'en-tête : le graphe ne montre pas tout.
+    pub fn fold_note(&self) -> Option<String> {
+        Some(self.folds.hidden_count()).filter(|count| *count > 0).map(|count| format!("{} collapsed", commits(count)))
+    }
+
+    /// Commits sélectionnés dans le graphe : la première et la dernière ligne,
+    /// et la colonne de leur branche. Les lignes des branches parallèles, entre
+    /// les deux, n'en sont pas.
+    pub fn picked_commits(&self) -> Option<(usize, usize, usize)> {
+        let len = self.store.len();
+        let from = self.pick_from.filter(|from| *from < len && self.selected < len)?;
+        Some((from.min(self.selected), from.max(self.selected), self.store.col(from)))
+    }
+
+    /// `V` dans le graphe : la sélection part du commit sous le curseur, et
+    /// suivra sa branche ; une seconde fois, elle est abandonnée.
+    fn pick_commits(&mut self) {
+        if self.pick_from.take().is_some() {
+            return self.set_flash("Selection dropped");
+        }
+        if self.filter.is_some() {
+            return self.set_flash("Nothing to select in a search: V takes the commits of a branch");
+        }
+        if self.selected >= self.store.len() || self.store.oid(self.selected).is_worktree() {
+            return self.set_flash("Nothing to select here: V takes commits");
+        }
+        self.pick_from = Some(self.selected);
+        self.set_flash("Selecting along the branch · j k extend · c collapses · y copies · Esc");
+    }
+
+    /// Étend la sélection le long de sa branche : le curseur saute les lignes
+    /// des branches parallèles et se pose sur le commit suivant de la sienne.
+    fn extend_commit_pick(&mut self, delta: isize) {
+        let down = delta > 0;
+        let mut moved = false;
+        for _ in 0..delta.unsigned_abs() {
+            let next = self.folds.along(&self.store, self.selected, down);
+            // Ce qui n'est pas commité ne se sélectionne pas.
+            let Some(next) = next.filter(|next| !self.store.oid(*next).is_worktree()) else { break };
+            (self.selected, moved) = (next, true);
+        }
+        // Tant que l'historique arrive, la branche peut encore continuer.
+        if !moved && (!down || self.log_done) {
+            self.set_flash(if down { "The branch ends here, and the selection stays on it" } else { "The branch starts here, and the selection stays on it" });
+        }
+        self.ensure_visible();
+    }
+
+    /// La ligne est-elle sur la branche de la sélection ?
+    fn on_picked_branch(&self, row: usize) -> bool {
+        let Some(from) = self.pick_from else { return false };
+        let (mut at, to) = (from.min(row), from.max(row));
+        while at < to {
+            let Next::Commit { row, .. } = self.store.below(at) else { return false };
+            at = row;
+        }
+        at == to
+    }
+
+    /// Hash des commits sélectionnés, un par ligne, du plus récent au plus ancien.
+    fn picked_hashes(&self) -> Option<String> {
+        let (top, bottom, _) = self.picked_commits()?;
+        let (mut hashes, mut at) = (vec![self.store.oid(top).to_hex()], top);
+        while at < bottom {
+            let Next::Commit { row, .. } = self.store.below(at) else { break };
+            if row > bottom {
+                break;
+            }
+            hashes.push(self.store.oid(row).to_hex());
+            at = row;
+        }
+        Some(hashes.join("\n"))
     }
 
     /// `H` : dans le graphe, amène le curseur sur le commit de HEAD et la vue
@@ -1374,7 +1586,7 @@ impl App {
     /// `V` : prend la première ligne affichée, ou abandonne la sélection.
     fn pick_lines(&mut self) {
         let Some(view) = self.code_view() else {
-            self.flash.set("Nothing to select here: V picks lines in a diff");
+            self.flash.set("Nothing to select here: V takes commits in the graph, lines in a diff");
             return;
         };
         if view.select.is_some() {
@@ -1684,12 +1896,18 @@ impl App {
     /// commit à retrouver ; `soft` garde l'ancienne liste à l'écran jusqu'aux
     /// premières lignes de la nouvelle.
     fn restart_log(&mut self, goto: Option<Oid>, soft: bool) {
+        // Les replis se retiennent par leurs commits : ils se retrouveront dans
+        // le graphe relu, et attendent pendant une recherche, qui n'en a pas.
+        self.folds.suspend(&self.store);
+        self.pick_from = None;
         self.stale = soft;
         if !self.stale {
             self.store = GraphStore::default();
             self.meta_cache.clear();
+            self.folds.clear_rows();
             self.selected = 0;
             self.top = 0;
+            self.shown_until = 0;
         }
         self.log_done = false;
         self.log_error = None;
@@ -1738,7 +1956,7 @@ impl App {
         // `gitchange` n'a pas d'historique à relire.
         if self.tool == Tool::Log {
             let current = self.pane.as_ref().map(|pane| pane.oid).or_else(|| self.selected_oid());
-            self.keep_offset = current.filter(|_| self.top > 0).map(|_| self.selected.saturating_sub(self.top));
+            self.keep_offset = current.filter(|_| self.top > 0).map(|_| self.folds.visible_between(self.top, self.selected));
             self.restart_log(current, true);
         }
         self.set_flash("Refreshed");
@@ -1886,6 +2104,11 @@ impl App {
     /// `y` : une sélection se copie tout de suite, comme en mode visuel ; sinon
     /// le sous-menu s'ouvre, et la touche suivante dit quoi copier.
     fn copy_or_ask(&mut self) {
+        // Des commits sélectionnés dans le graphe : leurs hash.
+        if let Some(hashes) = self.picked_hashes() {
+            self.pick_from = None;
+            return self.copy(hashes);
+        }
         if let Some(text) = self.selected_text() {
             self.copy(text);
             if let Some(view) = self.code_view() {
@@ -1974,7 +2197,7 @@ impl App {
             }
             // Pas de commit voisin dans `gitchange` : la liste des fichiers est seule.
             2 if self.tool == Tool::Log => {
-                let next = neighbour(self.selected, self.store.len());
+                let next = self.folds.step(self.selected, delta, self.store.len());
                 if next != self.selected {
                     self.open_commit(next);
                     self.ensure_visible();
@@ -1998,7 +2221,7 @@ impl App {
         }
         match &mut self.pane {
             None => {
-                self.selected = step(self.selected, self.store.len());
+                self.selected = self.folds.step(self.selected, delta, self.store.len());
                 self.ensure_visible();
             }
             Some(pane) => match pane.full.as_mut().or(pane.diff.as_mut()) {
@@ -2106,6 +2329,28 @@ impl App {
             }
             return;
         }
+        // Une sélection de commits ne survit qu'aux gestes qui la servent : tout
+        // autre l'abandonne, avant de faire ce qu'il a à faire.
+        let serves = matches!(
+            action,
+            Action::Move(_)
+                | Action::Page(_)
+                | Action::Top
+                | Action::Bottom
+                | Action::Back { .. }
+                | Action::PickLines
+                | Action::ToggleFold
+                | Action::CopySelected
+                | Action::ClickCommit(_)
+                | Action::ScrollGraph(_)
+                | Action::ScrollPane(_)
+                | Action::ToggleWrap
+                | Action::CycleNodes
+                | Action::Quit
+        );
+        if !serves {
+            self.pick_from = None;
+        }
         if self.picker.is_some() {
             return self.apply_in_picker(action);
         }
@@ -2143,6 +2388,9 @@ impl App {
                 | Action::GotoHead
                 | Action::CycleNodes
                 | Action::ClickCommit(_)
+                | Action::ToggleFold
+                | Action::ExpandAll
+                | Action::ClickFold(_)
         );
         if graph_only && self.tool == Tool::Changes {
             return;
@@ -2184,7 +2432,31 @@ impl App {
             Action::Quit => self.should_quit = true,
             // Traitées plus haut, dans toutes les vues.
             Action::History | Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => {}
+            // Dans le graphe, `V` prend des commits ; dans un diff, des lignes.
+            Action::PickLines if self.pane.is_none() && self.tool == Tool::Log => self.pick_commits(),
             Action::PickLines => self.pick_lines(),
+            Action::ToggleFold => self.toggle_fold(),
+            Action::ExpandAll => self.expand_all(),
+            Action::ClickFold(row) => self.fold_at(row),
+            // Des commits sélectionnés : les touches de déplacement suivent leur
+            // branche, et `Échap` rend la main avant de remonter.
+            Action::Move(delta) if self.pick_from.is_some() => self.extend_commit_pick(delta),
+            Action::Page(direction) if self.pick_from.is_some() => {
+                self.extend_commit_pick(direction * (self.graph_height.max(2) as isize - 1));
+            }
+            Action::Top if self.pick_from.is_some() => self.extend_commit_pick(isize::MIN),
+            Action::Bottom if self.pick_from.is_some() => self.extend_commit_pick(isize::MAX),
+            Action::Back { .. } if self.pick_from.is_some() => {
+                self.pick_from = None;
+                self.flash.set("Selection dropped");
+            }
+            // Un clic sur sa branche étend la sélection ; ailleurs, il l'abandonne.
+            Action::ClickCommit(row) if self.pick_from.is_some() && row < self.store.len() => {
+                if !self.on_picked_branch(row) {
+                    self.pick_from = None;
+                }
+                self.selected = row;
+            }
             // Une sélection de lignes tient le pas sur la lecture : les touches
             // de déplacement l'étendent, et on en sort avant de remonter.
             Action::Move(delta) if self.picking() => self.extend_pick(delta),
@@ -2278,12 +2550,7 @@ impl App {
                     self.goto_head();
                 }
             }
-            Action::ScrollGraph(delta) => {
-                self.top = self
-                    .top
-                    .saturating_add_signed(delta)
-                    .min(self.store.len().saturating_sub(1));
-            }
+            Action::ScrollGraph(delta) => self.top = self.folds.step(self.top, delta, self.store.len()),
             Action::ScrollPane(delta) => match &self.pane {
                 Some(pane) if pane.diff.is_some() => self.move_by(delta),
                 // Dans la liste des fichiers, la molette déplace la sélection d'un cran.

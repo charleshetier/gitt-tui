@@ -39,7 +39,7 @@ gitmerge path/to/repo
 
 Press `?` inside any of the tools for the list of shortcuts, or run it with `--help`.
 
-A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, and the next key says what, `R` reads again from git, `q` and `Esc` go back. `V` takes lines of a diff to copy, and `Ctrl+V` pastes into a search.
+A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, and the next key says what, `R` reads again from git, `q` and `Esc` go back. `V` selects — lines of a diff to copy, commits of a branch in the graph — and `Ctrl+V` pastes into a search.
 
 `gitchange` compares the working tree and the index to HEAD, and lists the untracked files too. `Enter` opens the diff of a file, `Enter` again the whole file; `R` reads the changes again. The selection with the mouse, the search with `/` and the wrapping with `z` work as in `gitlog`; what belongs to the graph (commit search, branch commands, `H`) is not there.
 
@@ -65,6 +65,54 @@ Drag the mouse over the code of a diff to select it: the text is copied to the c
 `V` does the same without the mouse. It takes the first line of code shown, `j` and `k` grow or shrink the selection, `y` copies it and `Esc` drops it — so scroll the first line you want to the top, then take as many as you need. With lines selected `y` copies them at once, as it does in visual mode; the menu is for when nothing is.
 
 Press `H` in the graph to jump to the HEAD commit, without opening it.
+
+### Collapsing a branch
+
+A graph with many branches is long to read. Press `c` on a commit to collapse its branch: the commits that follow it on the same line are put away behind the first of them, which stays on screen. `c` on that commit expands it again, and `C` expands everything.
+
+```text
+▾●─┼─╮ Merge feature/parser
+ ● │ │ Reader: buffer size
+ │ ● │ Lint: config file
+▾│ │ ● ◀ feature/parser  Parser: recover from errors
+ │ │ ● Parser: tests
+ ● │ │ Docs: usage
+ │ ● │ Lint: rules
+ │ │ ● Parser: errors
+ ●─╯ │ Fix the reader on empty files
+ │   ● Parser: grammar
+ │   ● Parser: tokens
+▾●───╯ ◇ v0.1.0  Add the reader
+```
+
+and, after `c` anywhere on `feature/parser`:
+
+```text
+▾●─┼─╮ Merge feature/parser
+ ● │ │ Reader: buffer size
+ │ ● │ Lint: config file
+▸│ │ ⊕ ◀ feature/parser  +4  Parser: recover from errors
+ ● │ ┆ Docs: usage
+ │ ● ┆ Lint: rules
+ ●─╯ ┆ Fix the reader on empty files
+▾●───╯ ◇ v0.1.0  Add the reader
+```
+
+A fold shows in four places. Its commit wears `⊕` instead of `●`, a chip in the colour of the branch says how many commits it puts away (`+4`), a chevron stands in the margin, and where rows of other branches run alongside, the line of the folded branch turns dotted (`┆`): commits are hidden along it. The header adds them all up — `4 commits collapsed` — so a graph that does not show everything says so.
+
+**A fold never lies about the graph.** A commit another branch hangs on stays in sight — a merge, a commit a branch starts from, the parent a merge points at — and so does a commit that carries a branch or a tag. So `c` collapses a *stretch*: from the nearest such commit at or above the cursor, down to the next one. A feature branch folds whole behind its tip; on `main`, the plain commits between two merges fold behind the upper one and the merges remain, which is what the trunk is read for. The rows of the parallel branches, which the date order weaves between those commits, do not move.
+
+**A selection folds too.** `V` selects commits in the graph, along the branch of the cursor. `j` and `k` extend it by jumping to the next commit *of that branch*, over the rows of the branches that run beside it: those rows are not selected, and do not take the colour of the selection. `g` and `G` go to the ends of the branch. Then `c` collapses the selection — a commit that has to stay in sight cuts it in two, and the message says how many were held — `y` copies the hashes of the selected commits, one per line, and `Esc` drops the selection.
+
+With the mouse: a dim chevron in the margin marks each commit a fold can start from. Click it to collapse; click the chevron or the chip of a fold to expand it.
+
+The cursor only stops on what is shown. Folds last for the session: they are found again after `R` and after a change of the branches shown, and step aside during a search, which has no graph and lists every commit it finds. Going to a commit a fold hides — from the history of a file, or by leaving a search on it — expands that fold: you went there to see it.
+
+| | |
+|---|---|
+| `c` | collapse the branch under the cursor, or the selection; on a fold, expand it |
+| `C` | expand all |
+| `V` | select commits along the branch: `j` `k` `g` `G` extend, `c` collapses, `y` copies the hashes, `Esc` drops |
 
 ### The history of a file
 
@@ -190,7 +238,7 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `history` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `collapse` `expand-all` `history` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 

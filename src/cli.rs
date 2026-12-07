@@ -45,6 +45,9 @@ Keys: ↑↓ j k move · Enter open · q or Esc go back · 1 2 3 level
              o show or hide the remote branches (origin) · O remote branches only
       ←→ h l scroll the diff sideways · PgUp PgDn g G · Ctrl+C quit
       H jump to the HEAD commit in the graph, without opening it
+      c collapse the branch under the cursor behind its first commit, or expand
+        it · C expand all · click the chevron in the margin of the graph
+      V select commits along a branch (j k extend), then c collapses, y copies
       z wrap or cut the long lines, in the graph and in the code; the
         branches and tags of a commit then wrap too, instead of a +N";
 

@@ -52,6 +52,16 @@ const ARROW_PLAIN: &str = "◀";
 const HEAD_NODE: &str = "◉";
 const COPY: &str = "\u{f0c5}";
 const COPY_PLAIN: &str = "⧉";
+/// Chevrons de la marge du graphe : un repli à déplier, une branche à replier.
+/// Ceux de Font Awesome sont étroits : ils tiennent dans la cellule de la marge.
+const FOLDED: &str = "\u{f105}";
+const FOLDED_PLAIN: &str = "▸";
+const UNFOLDED: &str = "\u{f107}";
+const UNFOLDED_PLAIN: &str = "▾";
+/// Puce d'un commit qui en range d'autres derrière lui, à la place de « ● ».
+const FOLD_NODE: &str = "⊕";
+/// Trait d'une branche le long de ses commits repliés, à la place de « │ ».
+const FOLD_LANE: &str = "┆";
 
 fn palette(index: u8) -> Color {
     PALETTE[index as usize % PALETTE.len()]
@@ -177,10 +187,11 @@ fn draw_header(buf: &mut Buffer, app: &mut App, area: Rect) {
         Head::Detached(oid) => format!(" · detached HEAD at {}", oid.short()),
         Head::Unborn => String::new(),
     };
-    let x = put(buf, x, area.y, text_end, &head, dim);
-    // Le graphe ne part pas de toutes les branches : l'en-tête le rappelle.
-    if let Some(note) = app.branch_note() {
-        put(buf, x, area.y, text_end, &format!(" · {note}"), Style::new().fg(Color::Yellow));
+    let mut x = put(buf, x, area.y, text_end, &head, dim);
+    // Le graphe ne part pas de toutes les branches, ou ne montre pas tous ses
+    // commits : l'en-tête le rappelle.
+    for note in [app.branch_note(), app.fold_note()].into_iter().flatten() {
+        x = put(buf, x, area.y, text_end, &format!(" · {note}"), Style::new().fg(Color::Yellow));
     }
 }
 
@@ -191,6 +202,7 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
     let dim = Style::new().fg(DIM);
     let end = area.right() - 1;
     let len = app.store.len();
+    app.shown_until = 0;
     if len == 0 {
         let (text, style) = match &app.log_error {
             Some(err) => (err.clone(), Style::new().fg(Color::Red)),
@@ -203,7 +215,8 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
         put(buf, area.x + 1, area.y, end, &text, style);
         return;
     }
-    app.top = app.top.min(len - 1);
+    // Le haut de la vue est une ligne montrée, jamais une ligne rangée dans un repli.
+    app.top = app.folds.visible_at_or_above(app.top.min(len - 1));
     // Repliées, les lignes n'ont plus toutes la même hauteur : si la sélection ne
     // tient pas à l'écran, le haut de la vue descend d'une ligne et le dessin reprend.
     for _ in 0..area.height.max(1) {
@@ -216,7 +229,7 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
             app.graph_height = whole.max(1);
             return;
         }
-        app.top += 1;
+        app.top = app.folds.step(app.top, 1, len);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
                 buf[(x, y)].reset();
@@ -229,14 +242,30 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
 /// lignes montrées en entier, et si la ligne sélectionnée en fait partie.
 fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool) {
     app.hit.graph_rows.clear();
+    app.hit.fold_marks.clear();
     let dim = Style::new().fg(DIM);
     let end = area.right() - 1;
     let len = app.store.len();
-    let last = (app.top + area.height as usize).min(len);
+    // Les lignes à montrer : celles qu'un repli cache se sautent.
+    let room = area.height as usize;
+    let mut shown: Vec<usize> = Vec::with_capacity(room);
+    let mut next = Some(app.top);
+    while let Some(row) = next.filter(|_| shown.len() < room) {
+        shown.push(row);
+        next = Some(app.folds.step(row, 1, len)).filter(|next| *next != row);
+    }
+    // L'écran n'est pas plein : tout ce qui est chargé y est passé, et la
+    // suite de l'historique peut encore le remplir.
+    app.shown_until = if shown.len() < room { len } else { shown.last().map_or(0, |last| last + 1) };
+    // Replis commencés plus haut, dont la branche longe encore ces lignes.
+    let mut folded = app.folds.covering(app.top);
+    let picked = app.picked_commits();
+    let (chevron_shut, chevron_open) = if app.plain { (FOLDED_PLAIN, UNFOLDED_PLAIN) } else { (FOLDED, UNFOLDED) };
 
     let nodes = app.node_style;
-    let graph_w = (app.top..last)
-        .map(|row| {
+    let graph_w = shown
+        .iter()
+        .map(|&row| {
             let cells = app.store.cells(row);
             // Le rail déborde d'une cellule à droite du commit.
             let extra = nodes != NodeStyle::Dots && cells.last().is_some_and(|c| c.bits & COMMIT != 0);
@@ -254,7 +283,7 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
 
     let (mut y, bottom) = (area.y, area.bottom());
     let (mut whole, mut selected_shown) = (0, false);
-    for row in app.top..last {
+    for row in shown {
         if y >= bottom {
             break;
         }
@@ -262,23 +291,48 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
         let oid = app.store.oid(row);
         // HEAD se repère de trois façons : le fond de sa ligne, sa puce, son étiquette.
         let head = app.labels.get(&oid).is_some_and(|labels| labels.iter().any(|label| label.is_head));
-        let (row_bg, lane_bg) = match (selected, head) {
-            (true, _) => (Some(SEL_BG), LANE_SEL_BG),
-            (false, true) => (Some(HEAD_BG), LANE_HEAD_BG),
-            (false, false) => (None, LANE_BG),
+        // Un commit sélectionné par `V` : ceux de sa branche, pas les lignes des
+        // branches parallèles qui s'y mêlent.
+        let in_pick = picked.is_some_and(|(top, bottom, col)| (top..=bottom).contains(&row) && app.store.col(row) == col);
+        let (row_bg, lane_bg) = match (in_pick, selected, head) {
+            (true, ..) => (Some(SELECT_BG), LANE_SEL_BG),
+            (false, true, _) => (Some(SEL_BG), LANE_SEL_BG),
+            (false, false, true) => (Some(HEAD_BG), LANE_HEAD_BG),
+            (false, false, false) => (None, LANE_BG),
         };
         if let Some(bg) = row_bg {
             buf.set_style(Rect::new(area.x, y, area.width, 1), Style::new().bg(bg));
         }
 
+        // La marge : un chevron là où une branche se déplie, ou peut se replier.
+        let fold = app.folds.at(row).copied();
+        let chevron = match fold {
+            Some(_) => Some((chevron_shut, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))),
+            None if app.foldable(row) => Some((chevron_open, dim)),
+            None => None,
+        };
+        if let Some((chevron, style)) = chevron {
+            put(buf, area.x, y, end, chevron, style);
+            app.hit.fold_marks.push((Rect::new(area.x, y, 1, 1), row));
+        }
+        // Branches repliées qui longent cette ligne : leur trait passe en
+        // pointillé, des commits s'y cachent. Sous un repli, la sienne aussi.
+        let dotted: Vec<usize> = folded.iter().filter(|(last, _)| *last > row).map(|(_, col)| 2 * col).collect();
+        let dotted_below: Vec<usize> = dotted.iter().copied().chain(fold.map(|fold| 2 * fold.col)).collect();
+
         // Ce qui n'est pas encore commité reste en retrait : puce et nom en gris.
         let grey = if selected { Color::Gray } else { DIM };
         let tint = oid.is_worktree().then_some(grey);
+        let node = match (fold, head) {
+            (Some(_), _) => FOLD_NODE,
+            (None, true) => HEAD_NODE,
+            (None, false) => "●",
+        };
         let cells = app.store.cells(row);
-        draw_graph_row(buf, area.x + 1, y, end, cells, graph_w as usize, (nodes, head), (lane_bg, tint));
+        draw_graph_row(buf, area.x + 1, y, end, cells, graph_w as usize, (nodes, node), (lane_bg, tint), &dotted);
         // Branches qui descendent vers la ligne suivante : elles longent une ligne repliée.
         let lanes: Vec<Cell> = cells.iter().take(graph_w as usize).copied().collect();
-        let below = Below { area, end, bottom, row_bg, cells: &lanes, lane_bg };
+        let below = Below { area, end, bottom, row_bg, cells: &lanes, lane_bg, dotted: &dotted_below };
 
         let color = palette(app.store.color(row));
         let meta = app.meta(row);
@@ -315,6 +369,16 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
                 let (last_x, last_y) = draw_labels(buf, x, y, text_end, labels, color, app.plain, shows, wrapping.then_some(&below));
                 (x, rows) = (last_x, last_y - y + 1);
             }
+            // Un repli dit combien de commits il range, dans la teinte de sa
+            // branche ; un clic sur la pastille le défait.
+            if let Some(fold) = fold {
+                let (at, style) = (y + rows - 1, Style::new().fg(color).bg(CHIP_BG).add_modifier(Modifier::BOLD));
+                let chip_end = put(buf, x, at, text_end, &format!(" +{} ", thousands(fold.count)), style);
+                if chip_end > x {
+                    app.hit.fold_marks.push((Rect::new(x, at, chip_end - x, 1), row));
+                    x = chip_end + 1;
+                }
+            }
             if !wrapping {
                 put(buf, x, y, text_end, &meta.subject, bright);
                 break 'line (1, true);
@@ -338,6 +402,9 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
             selected_shown |= selected;
         }
         y += rows;
+        if let Some(fold) = fold {
+            folded.push((fold.last, fold.col));
+        }
     }
     (whole, selected_shown)
 }
@@ -351,6 +418,8 @@ struct Below<'a> {
     row_bg: Option<Color>,
     cells: &'a [Cell],
     lane_bg: Color,
+    /// Cellules des branches repliées qui longent la ligne.
+    dotted: &'a [usize],
 }
 
 impl Below<'_> {
@@ -359,7 +428,7 @@ impl Below<'_> {
         if let Some(bg) = self.row_bg {
             buf.set_style(Rect::new(self.area.x, y, self.area.width, 1), Style::new().bg(bg));
         }
-        draw_graph_below(buf, self.area.x + 1, y, self.end, self.cells, self.lane_bg);
+        draw_graph_below(buf, self.area.x + 1, y, self.end, self.cells, self.lane_bg, self.dotted);
     }
 
     /// Il reste de la place sous la rangée `y`.
@@ -370,11 +439,10 @@ impl Below<'_> {
 
 /// Sous la première rangée d'une ligne repliée : les branches qui descendent
 /// vers la ligne suivante se prolongent d'un trait.
-fn draw_graph_below(buf: &mut Buffer, x0: u16, y: u16, end: u16, cells: &[Cell], lane_bg: Color) {
+fn draw_graph_below(buf: &mut Buffer, x0: u16, y: u16, end: u16, cells: &[Cell], lane_bg: Color, dotted: &[usize]) {
     for (i, cell) in cells.iter().enumerate().filter(|(_, cell)| cell.bits & DOWN != 0) {
-        let line = Cell { bits: UP | DOWN, color: cell.color };
         let style = Style::new().fg(palette(cell.color)).bg(lane_bg);
-        put(buf, x0 + i as u16, y, end, line.glyph().encode_utf8(&mut [0; 4]), style);
+        put(buf, x0 + i as u16, y, end, if dotted.contains(&i) { FOLD_LANE } else { "│" }, style);
     }
 }
 
@@ -843,8 +911,9 @@ fn put_code(buf: &mut Buffer, x: u16, y: u16, end: u16, line: &DiffLine, skip: u
 }
 
 /// Dessine les cellules du graphe d'une ligne selon le style des commits ;
-/// `head` y change la puce. Chaque colonne active reçoit un fond `lane_bg`, large
-/// d'une cellule. `tint` remplace la teinte des branches sur toute la ligne.
+/// `node` est la puce du commit. Chaque colonne active reçoit un fond `lane_bg`,
+/// large d'une cellule. `tint` remplace la teinte des branches sur toute la
+/// ligne. `dotted` : cellules des branches repliées qui longent la ligne.
 #[allow(clippy::too_many_arguments)]
 fn draw_graph_row(
     buf: &mut Buffer,
@@ -853,8 +922,9 @@ fn draw_graph_row(
     end: u16,
     cells: &[Cell],
     width: usize,
-    (nodes, head): (NodeStyle, bool),
+    (nodes, node): (NodeStyle, &str),
     (lane_bg, tint): (Color, Option<Color>),
+    dotted: &[usize],
 ) {
     let at = |i: usize| cells.get(i).copied().unwrap_or_default();
     for i in 0..width {
@@ -874,10 +944,12 @@ fn draw_graph_row(
                 let rail = Cell { bits, color: cell.color };
                 (rail.glyph().encode_utf8(&mut glyph), cell.color, false)
             }
-            NodeStyle::Rail if after_commit => (if head { HEAD_NODE } else { "●" }, before.color, true),
+            NodeStyle::Rail if after_commit => (node, before.color, true),
             _ if cell.bits == 0 => continue,
-            _ if is_commit && head => (HEAD_NODE, cell.color, true),
-            _ => (cell.glyph().encode_utf8(&mut glyph), cell.color, is_commit),
+            _ if is_commit => (node, cell.color, true),
+            // Une branche repliée ne fait que passer : son trait le dit.
+            _ if cell.bits == UP | DOWN && dotted.contains(&i) => (FOLD_LANE, cell.color, false),
+            _ => (cell.glyph().encode_utf8(&mut glyph), cell.color, false),
         };
         let mut style = Style::new().fg(tint.unwrap_or(palette(color)));
         if bold {
@@ -1104,7 +1176,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", ""),
     ("", "Actions"),
     ("y", "Copy: yy the line, ym message, yt tag, yb branch, yc hash"),
-    ("V", "Select lines of a diff: j k extend, y copies, Esc drops"),
+    ("V", "Select commits along a branch, or lines of a diff: j k, y"),
+    ("c · C", "Collapse or expand the branch, or the selection · expand all"),
     ("L", "History of the file, or of the change on screen"),
     ("b h · b f", "Branch hierarchy · pick the branches of the graph"),
     ("b t · r", "Show or hide the tags · in the hierarchy, root here"),
@@ -1116,6 +1189,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", ""),
     ("", "Mouse"),
     ("Click · wheel", "Select a commit or a file, Enter opens it · scroll"),
+    ("Click chevron", "In the margin of the graph: collapse or expand a branch"),
     ("Click copy icon", "The hash of the open commit, or its whole message"),
     ("Click header", "On the folder: copy its path; on the repo: its URL"),
     ("Drag on a diff", "Select code: it is copied when the button is released"),

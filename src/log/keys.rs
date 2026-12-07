@@ -63,6 +63,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("root", "r"),
     ("copy", "y"),
     ("select-lines", "V"),
+    ("collapse", "c"),
+    ("expand-all", "C"),
     ("history", "L"),
     ("next", "n"),
     ("previous", "N"),
@@ -148,6 +150,8 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('r') => Action::RootHere,
         KeyCode::Char('y') => Action::CopySelected,
         KeyCode::Char('V') => Action::PickLines,
+        KeyCode::Char('c') => Action::ToggleFold,
+        KeyCode::Char('C') => Action::ExpandAll,
         KeyCode::Char('n') => Action::Step(1),
         KeyCode::Char('N') => Action::Step(-1),
         KeyCode::Tab => Action::Sibling(1),
@@ -200,6 +204,11 @@ pub(crate) fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
             }
             if hit.card_copy.is_some_and(|rect| rect.contains(pos)) {
                 return Some(Action::CopyMessage);
+            }
+            // Un chevron de la marge, ou la pastille d'un repli : la branche se
+            // replie ou se déplie, sans que le curseur ne bouge.
+            if let Some((_, row)) = hit.fold_marks.iter().find(|(rect, _)| rect.contains(pos)) {
+                return Some(Action::ClickFold(*row));
             }
             if hit.graph.contains(pos) {
                 // Sous la dernière ligne du graphe, il n'y a rien à ouvrir.

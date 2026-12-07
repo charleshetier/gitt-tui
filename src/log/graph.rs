@@ -214,6 +214,25 @@ impl Batch {
     }
 }
 
+/// Ce qu'on trouve en descendant une branche depuis un de ses commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Le commit suivant de la branche. `joined` : entre les deux, un merge venu
+    /// d'une autre branche a rejoint la colonne — c'est ce commit qu'il désigne.
+    Commit { row: usize, joined: bool },
+    /// La branche s'arrête : c'était son premier commit, ou sa colonne en rejoint une autre.
+    End,
+    /// La suite n'est pas encore chargée.
+    Unloaded,
+}
+
+/// Un merge rejoint-il la colonne dans cette cellule ? Son trait s'y arrête, d'un
+/// seul côté ; celui qui ne fait que la croiser la traverse de part en part.
+fn joins(bits: u8) -> bool {
+    let sides = bits & (LEFT | RIGHT);
+    sides == LEFT || sides == RIGHT
+}
+
 /// Toutes les lignes reçues, sans aucun texte : identifiant, colonne, cellules.
 #[derive(Default)]
 pub struct GraphStore {
@@ -261,6 +280,67 @@ impl GraphStore {
             .chunks_exact(self.oid_len)
             .position(|candidate| candidate == oid.as_bytes())
             .map(|i| i + from)
+    }
+
+    /// Colonne du commit de la ligne.
+    pub fn col(&self, row: usize) -> usize {
+        self.rows[row].col as usize
+    }
+
+    /// Ce qui traverse la colonne `col` sur la ligne `row`.
+    fn lane(&self, row: usize, col: usize) -> u8 {
+        self.cells(row).get(2 * col).map_or(0, |cell| cell.bits)
+    }
+
+    /// Une autre branche s'attache à cette ligne : c'est un merge, ou un commit
+    /// d'où part une branche. Un trait horizontal le dit.
+    pub fn crosses(&self, row: usize) -> bool {
+        self.cells(row).iter().any(|cell| cell.bits & (LEFT | RIGHT) != 0)
+    }
+
+    /// Le commit suivant de la même branche, vers le bas. Une branche garde sa
+    /// colonne de son premier commit à l'endroit où elle en rejoint une autre :
+    /// les lignes d'entre deux sont celles des branches parallèles.
+    pub fn below(&self, row: usize) -> Next {
+        let col = self.col(row);
+        if self.lane(row, col) & DOWN == 0 {
+            return Next::End;
+        }
+        let mut joined = false;
+        for next in row + 1..self.len() {
+            let bits = self.lane(next, col);
+            if bits & COMMIT != 0 {
+                return Next::Commit { row: next, joined };
+            }
+            // La colonne se referme : la branche rejoint un commit d'une autre.
+            if bits & DOWN == 0 {
+                return Next::End;
+            }
+            joined |= joins(bits);
+        }
+        Next::Unloaded
+    }
+
+    /// Le commit précédent de la même branche, vers le haut, et si un merge venu
+    /// d'une autre branche a rejoint la colonne entre les deux.
+    pub fn above(&self, row: usize) -> Option<(usize, bool)> {
+        let col = self.col(row);
+        if self.lane(row, col) & UP == 0 {
+            return None;
+        }
+        let mut joined = false;
+        for prev in (0..row).rev() {
+            let bits = self.lane(prev, col);
+            if bits & COMMIT != 0 {
+                return Some((prev, joined));
+            }
+            // La colonne s'ouvre ici, pour le parent d'un merge : rien au-dessus.
+            if bits & UP == 0 {
+                return None;
+            }
+            joined |= joins(bits);
+        }
+        None
     }
 
     /// Mémoire réservée par les lignes, en octets.

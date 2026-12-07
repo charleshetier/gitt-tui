@@ -62,6 +62,12 @@ const UNFOLDED_PLAIN: &str = "▾";
 const FOLD_NODE: &str = "⊕";
 /// Trait d'une branche le long de ses commits repliés, à la place de « │ ».
 const FOLD_LANE: &str = "┆";
+/// Branches épinglées en haut du graphe : le fond de leurs rangées, la bande
+/// de leurs colonnes, et la puce creuse qui tient la place du commit resté
+/// plus haut.
+const PIN_BG: Color = Color::Indexed(234);
+const PIN_LANE_BG: Color = Color::Indexed(237);
+const PIN_NODE: &str = "○";
 
 fn palette(index: u8) -> Color {
     PALETTE[index as usize % PALETTE.len()]
@@ -196,6 +202,8 @@ fn draw_header(buf: &mut Buffer, app: &mut App, area: Rect) {
 }
 
 fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
+    // Hauteur du rendu précédent : ce que le curseur tenait pour l'écran.
+    let reach = app.graph_height;
     app.graph_height = area.height as usize;
     app.hit.graph = area;
     app.hit.graph_rows.clear();
@@ -221,15 +229,23 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
     // tient pas à l'écran, le haut de la vue descend d'une ligne et le dessin reprend.
     for _ in 0..area.height.max(1) {
         let (whole, selected_shown) = draw_graph_rows(buf, app, area);
-        if !app.wrap {
-            return;
+        if app.wrap {
+            if selected_shown || app.selected <= app.top {
+                // Les hauteurs se comptent désormais en lignes du graphe, pas en rangées de l'écran.
+                app.graph_height = whole.max(1);
+                return;
+            }
+            app.top = app.folds.step(app.top, 1, len);
+        } else {
+            // Une branche de plus s'est épinglée, et le graphe a perdu une
+            // rangée : le curseur qui tenait à l'écran y reste. Celui que la
+            // molette avait déjà laissé hors de vue n'y est pas ramené.
+            let (height, gap) = (app.graph_height, app.folds.visible_between(app.top, app.selected));
+            if app.selected <= app.top || gap < height || gap >= reach {
+                return;
+            }
+            app.top = app.folds.step(app.selected, 1 - height as isize, len);
         }
-        if selected_shown || app.selected <= app.top {
-            // Les hauteurs se comptent désormais en lignes du graphe, pas en rangées de l'écran.
-            app.graph_height = whole.max(1);
-            return;
-        }
-        app.top = app.folds.step(app.top, 1, len);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
                 buf[(x, y)].reset();
@@ -243,9 +259,17 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
 fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool) {
     app.hit.graph_rows.clear();
     app.hit.fold_marks.clear();
+    app.hit.pins.clear();
     let dim = Style::new().fg(DIM);
     let end = area.right() - 1;
     let len = app.store.len();
+    // Les branches dont le commit est passé au-dessus de la vue gardent une
+    // rangée en haut, une par branche ; le graphe prend ce qui reste, et jamais
+    // moins des deux tiers.
+    let (pins, more) = app.pinned(area.height as usize / 3, area.width as usize / 3);
+    let sticky = Rect::new(area.x, area.y, area.width, pins.len() as u16);
+    let area = Rect::new(area.x, area.y + sticky.height, area.width, area.height - sticky.height);
+    (app.hit.graph, app.hit.pinned, app.graph_height) = (area, sticky, area.height as usize);
     // Les lignes à montrer : celles qu'un repli cache se sautent.
     let room = area.height as usize;
     let mut shown: Vec<usize> = Vec::with_capacity(room);
@@ -280,6 +304,36 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
     let hash_x = area.x + 1 + graph_w + 1;
     let text_x = if show_hash { hash_x + 8 } else { hash_x };
     let now = now_secs();
+
+    // La section épinglée se lit comme le graphe : chaque branche a sa rangée,
+    // une puce creuse dans sa colonne — son commit est plus haut — et son
+    // étiquette où les commits ont la leur. Les colonnes continuent dessous.
+    for (index, &(_, row)) in pins.iter().enumerate() {
+        let y = sticky.y + index as u16;
+        buf.set_style(Rect::new(sticky.x, y, sticky.width, 1), Style::new().bg(PIN_BG));
+        let lanes = app.store.cells(app.top).iter().enumerate().take(graph_w as usize).step_by(2);
+        for (cell_index, cell) in lanes.filter(|(_, cell)| cell.bits & UP != 0) {
+            let style = Style::new().fg(palette(cell.color)).bg(PIN_LANE_BG);
+            let (glyph, style) = match pins.iter().position(|(pinned, _)| *pinned == cell_index / 2) {
+                Some(rank) if rank == index => (PIN_NODE, style.add_modifier(Modifier::BOLD)),
+                // Sa rangée est plus bas : la branche n'est pas encore là.
+                Some(rank) if rank > index => continue,
+                // Épinglée plus haut, ou sans étiquette : elle ne fait que passer.
+                _ => ("│", style),
+            };
+            put(buf, area.x + 1 + cell_index as u16, y, end, glyph, style);
+        }
+        if let Some(labels) = app.labels.get(&app.store.oid(row)) {
+            let shows = |label: &Label| label.kind != RefKind::Tag && app.shows(label);
+            let color = palette(app.store.color(row));
+            let (x, _) = draw_labels(buf, text_x, y, end, labels, color, app.plain, shows, None);
+            // Trop de branches pour le tiers de l'écran : la dernière rangée le dit.
+            if more > 0 && index + 1 == pins.len() {
+                put(buf, x, y, end, &format!("+{more} more"), dim);
+            }
+        }
+        app.hit.pins.push((Rect::new(sticky.x, y, sticky.width, 1), row));
+    }
 
     let (mut y, bottom) = (area.y, area.bottom());
     let (mut whole, mut selected_shown) = (0, false);
@@ -1182,6 +1236,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("b h · b f", "Branch hierarchy · pick the branches of the graph"),
     ("b t · r", "Show or hide the tags · in the hierarchy, root here"),
     ("b o · b O", "Hide the remote branches (origin) · show only them"),
+    ("b p", "Pin above the graph the branches scrolled out of sight, or not"),
 
     ("s", "Search: c hash, m message, f file, h +h -h hunk"),
     ("S · z · R", "Commit style · wrap the lines and the labels · refresh"),
@@ -1190,6 +1245,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", "Mouse"),
     ("Click · wheel", "Select a commit or a file, Enter opens it · scroll"),
     ("Click chevron", "In the margin of the graph: collapse or expand a branch"),
+    ("Click pinned branch", "Above the graph: jump to the commit of that branch"),
     ("Click copy icon", "The hash of the open commit, or its whole message"),
     ("Click header", "On the folder: copy its path; on the repo: its URL"),
     ("Drag on a diff", "Select code: it is copied when the button is released"),
@@ -1241,6 +1297,7 @@ const BRANCH_KEYS: &[(&str, &str)] = &[
     ("o", "show or hide the remote branches"),
     ("O", "remote branches only, or all"),
     ("t", "show or hide the tags"),
+    ("p", "pin the branches above the graph, or not"),
 ];
 
 /// Panneaux des branches, par-dessus le graphe ou la hiérarchie : le sous-menu

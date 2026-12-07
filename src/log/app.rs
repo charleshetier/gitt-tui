@@ -19,7 +19,7 @@ use crate::log::git::{
     self, DiffMsg, DiffWorker, FileReq, Filter, Head, Label, LogMsg, LogStream, Meta, MetaReader, RefKind, Repo, Revs,
     SearchKind,
 };
-use crate::log::graph::{GraphStore, Next, Oid};
+use crate::log::graph::{GraphStore, Next, Oid, UP};
 use crate::log::hierarchy::{self, BranchRow};
 
 /// Lignes gardées d'avance sous le bas de l'écran avant de laisser git en pause.
@@ -438,6 +438,10 @@ pub struct HitMap {
     /// Chevrons de la marge et pastilles des replis : un clic replie ou déplie
     /// la branche de cette ligne du graphe.
     pub fold_marks: Vec<(Rect, usize)>,
+    /// Branches épinglées au-dessus du graphe : la section, puis chaque rangée
+    /// et la ligne du commit qui porte la branche — un clic y mène.
+    pub pinned: Rect,
+    pub pins: Vec<(Rect, usize)>,
     pub pane: Rect,
     pub files: Rect,
     pub file_top: usize,
@@ -555,6 +559,11 @@ pub enum Action {
     ExpandAll,
     /// Clic sur un chevron ou sur la pastille d'un repli.
     ClickFold(usize),
+    /// Clic sur une branche épinglée en haut du graphe : on va à son commit.
+    ClickPin(usize),
+    /// `b` `p` : épingle ou non, en haut du graphe, les branches dont le commit
+    /// est passé au-dessus de la vue.
+    TogglePins,
     /// `Ctrl+V` dans une saisie : y coller le presse-papiers.
     PromptPaste,
     /// `y` : copie ce qui est sélectionné, sinon ouvre le sous-menu de copie.
@@ -650,6 +659,12 @@ pub struct App {
     /// Ligne qui suit la dernière dessinée : avec des replis, l'écran va plus
     /// loin dans l'historique que sa hauteur ne le dit.
     pub shown_until: usize,
+    /// Les branches dont le commit est passé au-dessus de la vue restent
+    /// épinglées en haut du graphe.
+    pub pin: bool,
+    /// Pour un commit, celui qui porte sa branche, plus haut sur la même ligne
+    /// du graphe : retenu, pour ne pas la remonter à chaque rendu.
+    pin_memo: HashMap<usize, Option<usize>>,
     /// Hauteurs visibles, renseignées par le rendu.
     pub graph_height: usize,
     pub pane_height: usize,
@@ -729,6 +744,8 @@ impl App {
             folds: Folds::default(),
             pick_from: None,
             shown_until: 0,
+            pin: true,
+            pin_memo: HashMap::new(),
             graph_height: 0,
             pane_height: 0,
             pane: None,
@@ -846,6 +863,7 @@ impl App {
         if std::mem::take(&mut self.stale) {
             self.store = GraphStore::default();
             self.meta_cache.clear();
+            self.pin_memo.clear();
             self.folds.clear_rows();
             self.selected = 0;
             self.top = 0;
@@ -1048,6 +1066,58 @@ impl App {
     fn keeps_row(&self, row: usize) -> bool {
         let oid = self.store.oid(row);
         oid.is_worktree() || self.labels.get(&oid).is_some_and(|labels| labels.iter().any(|label| self.shows(label)))
+    }
+
+    /// Le commit de la ligne porte-t-il une branche que le graphe montre ? Un
+    /// tag n'en est pas une.
+    fn carries_branch(&self, row: usize) -> bool {
+        let labels = self.labels.get(&self.store.oid(row));
+        labels.is_some_and(|labels| labels.iter().any(|label| label.kind != RefKind::Tag && self.shows(label)))
+    }
+
+    /// Le commit qui porte la branche de la ligne du graphe descendant en
+    /// `row` par la colonne `col` : le plus proche, en la remontant.
+    fn branch_above(&mut self, row: usize, col: usize) -> Option<usize> {
+        let start = self.store.commit_above(row, col)?;
+        let mut at = Some(start);
+        let found = loop {
+            let Some(row) = at else { break None };
+            // Déjà remontée d'ici, ou d'un commit plus bas dont on vient.
+            if let Some(known) = self.pin_memo.get(&row) {
+                break *known;
+            }
+            if self.carries_branch(row) {
+                break Some(row);
+            }
+            at = self.store.above(row).map(|(prev, _)| prev);
+        };
+        if self.pin_memo.len() >= META_CACHE * 16 {
+            self.pin_memo.clear();
+        }
+        self.pin_memo.insert(start, found);
+        found
+    }
+
+    /// Branches à épingler en haut du graphe : celles des lignes qui descendent
+    /// dans la vue et dont le commit étiqueté est resté au-dessus. Pour chacune,
+    /// sa colonne et la ligne de ce commit, de gauche à droite ; `room` en borne
+    /// le nombre, `width` les cellules du graphe qu'on regarde. Renvoie aussi
+    /// combien n'ont pas trouvé de place.
+    pub fn pinned(&mut self, room: usize, width: usize) -> (Vec<(usize, usize)>, usize) {
+        let (mut pins, mut more) = (Vec::new(), 0);
+        if !self.pin || self.filter.is_some() || self.top >= self.store.len() {
+            return (pins, more);
+        }
+        let cells = self.store.cells(self.top).iter().enumerate().take(width).step_by(2);
+        let lanes: Vec<usize> = cells.filter(|(_, cell)| cell.bits & UP != 0).map(|(index, _)| index / 2).collect();
+        for col in lanes {
+            match self.branch_above(self.top, col) {
+                Some(row) if pins.len() < room => pins.push((col, row)),
+                Some(_) => more += 1,
+                None => {}
+            }
+        }
+        (pins, more)
     }
 
     /// Le commit de la ligne ouvrirait un repli : la marge lui donne un chevron.
@@ -1762,6 +1832,7 @@ impl App {
                 Action::PromptKey('o') => Action::ToggleRemotes,
                 Action::PromptKey('O') => Action::OnlyRemotes,
                 Action::PromptKey('t') => Action::ToggleTags,
+                Action::PromptKey('p') => Action::TogglePins,
                 _ => return,
             };
             return self.apply(next);
@@ -1904,6 +1975,7 @@ impl App {
         if !self.stale {
             self.store = GraphStore::default();
             self.meta_cache.clear();
+            self.pin_memo.clear();
             self.folds.clear_rows();
             self.selected = 0;
             self.top = 0;
@@ -2391,6 +2463,8 @@ impl App {
                 | Action::ToggleFold
                 | Action::ExpandAll
                 | Action::ClickFold(_)
+                | Action::ClickPin(_)
+                | Action::TogglePins
         );
         if graph_only && self.tool == Tool::Changes {
             return;
@@ -2418,6 +2492,10 @@ impl App {
                 return self.set_scope(if self.scope == Scope::Remote { Scope::All } else { Scope::Remote });
             }
             Action::ToggleTags => return self.toggle_tags(),
+            Action::TogglePins => {
+                self.pin = !self.pin;
+                return self.set_flash(if self.pin { "Branches pinned above the graph" } else { "Branches no longer pinned" });
+            }
             // Depuis la hiérarchie, `b` `h` la referme.
             Action::ToggleHierarchy if self.hierarchy.is_some() => {
                 self.hierarchy = None;
@@ -2438,6 +2516,16 @@ impl App {
             Action::ToggleFold => self.toggle_fold(),
             Action::ExpandAll => self.expand_all(),
             Action::ClickFold(row) => self.fold_at(row),
+            // Une branche épinglée mène à son commit ; le détail ouvert suit,
+            // comme après un clic dans le graphe.
+            Action::ClickPin(row) if row < self.store.len() => {
+                self.show_row(row);
+                if self.pane.is_some() {
+                    self.close_diff();
+                    self.open_commit(row);
+                }
+            }
+            Action::ClickPin(_) => {}
             // Des commits sélectionnés : les touches de déplacement suivent leur
             // branche, et `Échap` rend la main avant de remonter.
             Action::Move(delta) if self.pick_from.is_some() => self.extend_commit_pick(delta),
@@ -2581,7 +2669,8 @@ impl App {
             | Action::PickBranches
             | Action::ToggleRemotes
             | Action::OnlyRemotes
-            | Action::ToggleTags => {}
+            | Action::ToggleTags
+            | Action::TogglePins => {}
             Action::CycleNodes => {
                 self.node_style = match self.node_style {
                     NodeStyle::Dots => NodeStyle::Rail,

@@ -43,6 +43,7 @@ Keys: ↑↓ j k move · Enter open · q or Esc go back · 1 2 3 level
       b then h branch hierarchy, where r roots the tree on a branch
              f pick the branches of the graph · t show or hide the tags
              o show or hide the remote branches (origin) · O remote branches only
+             p pin above the graph the branches scrolled out of sight, or not
       ←→ h l scroll the diff sideways · PgUp PgDn g G · Ctrl+C quit
       H jump to the HEAD commit in the graph, without opening it
       c collapse the branch under the cursor behind its first commit, or expand

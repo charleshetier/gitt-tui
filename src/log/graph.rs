@@ -321,6 +321,22 @@ impl GraphStore {
         Next::Unloaded
     }
 
+    /// Le commit le plus proche au-dessus de `row` sur la branche qui y descend
+    /// par la colonne `col`. Aucun quand la colonne s'ouvre en chemin, pour le
+    /// parent d'un merge : la branche commence là, sans commit.
+    pub fn commit_above(&self, row: usize, col: usize) -> Option<usize> {
+        for prev in (0..row).rev() {
+            let bits = self.lane(prev, col);
+            if bits & COMMIT != 0 {
+                return Some(prev);
+            }
+            if bits & UP == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Le commit précédent de la même branche, vers le haut, et si un merge venu
     /// d'une autre branche a rejoint la colonne entre les deux.
     pub fn above(&self, row: usize) -> Option<(usize, bool)> {

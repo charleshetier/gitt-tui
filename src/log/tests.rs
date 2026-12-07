@@ -2661,3 +2661,120 @@ fn a_fold_grows_with_the_history_being_read() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Les branches dont le commit est passé au-dessus de la vue restent épinglées
+/// en haut du graphe, chacune dans sa colonne ; un clic mène à son commit.
+#[test]
+fn branches_scrolled_out_of_sight_stay_pinned() {
+    let dir = make_branchy_repo("pins");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    // Douze rangées pour le graphe : la section en prend quatre au plus.
+    let rows = |app: &mut App| -> Vec<String> { screen(app, 100, 14).lines().skip(2).map(|line| line.trim_end().to_string()).collect() };
+
+    // En haut de l'historique, toutes les étiquettes sont à l'écran : rien d'épinglé.
+    let view = rows(&mut app);
+    assert!(view[0].contains("◀ HEAD → main  Tidy the build") && !view.concat().contains('○'), "{view:#?}");
+    assert_eq!((app.graph_height, app.hit.pinned.height), (12, 0));
+
+    // La pointe de main passe au-dessus : elle garde une rangée, dans sa colonne.
+    app.apply(Action::ScrollGraph(1));
+    let view = rows(&mut app);
+    assert_eq!(view[0], " ○             ◀ HEAD → main");
+    assert!(view[1].starts_with(" ●     ") && view[1].contains("Bump version"), "{view:#?}");
+    assert_eq!((app.graph_height, app.hit.pinned.height, app.hit.graph.y), (11, 1, 3));
+
+    // Trois branches descendent dans la vue : chacune sa rangée, de gauche à
+    // droite, et les colonnes continuent dessous comme dans le graphe.
+    app.apply(Action::ScrollGraph(8));
+    let view = rows(&mut app);
+    assert_eq!(view[0], " ○             ◀ HEAD → main");
+    assert_eq!(view[1], " │ ○           ◀ feature/lint");
+    assert_eq!(view[2], " │ │ ○         ◀ feature/parser");
+    assert!(view[3].starts_with(" │ │ ● ") && view[3].contains("Parser: tests"), "{view:#?}");
+    // Le tag n'est pas une branche, et la branche qui a rejoint main n'est plus épinglée.
+    app.apply(Action::ScrollGraph(8));
+    let view = rows(&mut app);
+    assert!(view[0].starts_with(" ○ ") && view[0].ends_with("◀ HEAD → main") && !view[1..].concat().contains('○'), "{view:#?}");
+    assert!(view[1].starts_with(" ● ") && view[1].contains("Initial skeleton"), "{view:#?}");
+
+    // Le curseur qui descend reste à l'écran quand une rangée de plus s'épingle.
+    app.apply(Action::Top);
+    rows(&mut app);
+    for _ in 0..17 {
+        press(&mut app, "j");
+        let (subject, view) = (here(&mut app), rows(&mut app));
+        assert!(view.iter().any(|line| line.contains(&subject)), "{subject} est à l'écran\n{view:#?}");
+    }
+
+    // Un clic sur une branche épinglée mène à son commit.
+    app.apply(Action::Top);
+    app.apply(Action::ScrollGraph(9));
+    rows(&mut app);
+    let pinned = app.hit.pinned;
+    let click = |app: &mut App, column: u16, row: u16| {
+        let event = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE };
+        let action = keys::on_mouse(app, event).expect("le clic porte");
+        app.apply(action);
+    };
+    click(&mut app, pinned.x + 20, pinned.y + 1);
+    assert_eq!(here(&mut app), "Lint: report");
+    let view = rows(&mut app);
+    assert!(view.iter().any(|line| line.contains("◀ feature/lint  Lint: report")), "{view:#?}");
+    // La molette défile aussi au-dessus de la section.
+    app.apply(Action::Top);
+    app.apply(Action::ScrollGraph(9));
+    rows(&mut app);
+    let wheel = MouseEvent { kind: MouseEventKind::ScrollDown, column: 5, row: app.hit.pinned.y, modifiers: KeyModifiers::NONE };
+    assert!(matches!(keys::on_mouse(&app, wheel), Some(Action::ScrollGraph(3))));
+
+    // Une branche sans étiquette — supprimée après son merge — ne s'épingle
+    // pas : sa colonne traverse la section.
+    git(&dir, &["branch", "-q", "-D", "feature/parser"]);
+    press(&mut app, "R");
+    wait(&mut app, "relecture", |app| app.log_done);
+    app.apply(Action::Top);
+    app.apply(Action::ScrollGraph(9));
+    let view = rows(&mut app);
+    assert_eq!(view[0], " ○   │         ◀ HEAD → main");
+    assert_eq!(view[1], " │ ○ │         ◀ feature/lint");
+    assert!(view[2].starts_with(" │ │ ● ") && view[2].contains("Parser: tests"), "{view:#?}");
+
+    // `b` `p` : la section se retire, et revient.
+    press(&mut app, "bp");
+    assert_eq!(app.flash(), Some("Branches no longer pinned"));
+    let view = rows(&mut app);
+    assert!(!view.concat().contains('○') && view[0].contains("Parser: tests"), "{view:#?}");
+    assert_eq!(app.graph_height, 12);
+    press(&mut app, "bp");
+    assert_eq!(app.flash(), Some("Branches pinned above the graph"));
+    assert!(rows(&mut app)[0].contains("◀ HEAD → main"));
+
+    // Une recherche n'a pas de branches à suivre.
+    press(&mut app, "smParser\n");
+    wait(&mut app, "recherche", |app| app.log_done && !app.stale);
+    app.apply(Action::ScrollGraph(2));
+    assert!(!rows(&mut app).concat().contains('○'));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Au-delà du tiers de l'écran, les branches de trop se comptent sur la
+/// dernière rangée épinglée.
+#[test]
+fn pinned_branches_never_take_more_than_a_third() {
+    let dir = make_branchy_repo("pinroom");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    // Sept rangées pour le graphe : deux au plus pour la section.
+    app.apply(Action::ScrollGraph(9));
+    let view: Vec<String> = screen(&mut app, 100, 9).lines().skip(2).map(|line| line.trim_end().to_string()).collect();
+    assert_eq!(view[0], " ○   │         ◀ HEAD → main");
+    assert_eq!(view[1], " │ ○ │         ◀ feature/lint  +1 more");
+    assert!(view[2].contains("Parser: tests"), "{view:#?}");
+    assert_eq!((app.graph_height, app.hit.pins.len()), (5, 2));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -114,6 +114,23 @@ The cursor only stops on what is shown. Folds last for the session: they are fou
 | `C` | expand all |
 | `V` | select commits along the branch: `j` `k` `g` `G` extend, `c` collapses, `y` copies the hashes, `Esc` drops |
 
+### Branches stay in sight
+
+Scroll down, and the label of a branch leaves by the top while its commits are still on screen. So each branch whose line comes down into the view keeps a row above the graph, pinned there:
+
+```text
+ ○             ◀ HEAD → main
+ │ ○           ◀ feature/lint
+ │ │ ○         ◀ feature/parser
+ │ │ ● 8e23bc7 Parser: tests
+ ● │ │ 847ea9e Docs: usage
+ │ ● │ ff385bd Lint: rules
+```
+
+The section reads like the graph it sits on: a hollow bullet in the column of the branch — its commit is further up — the label where commits wear theirs, and the columns going on underneath. The label is that of the nearest commit above, on the same line, that carries a branch; a tag is not a branch and is not pinned. A line with no branch on it — one deleted after its merge — only passes through.
+
+Click a pinned branch to go to its commit. The section comes and goes as you scroll, takes a third of the graph at most — the last row then counts the branches left out, `+2 more` — and `b` `p` turns it off and on.
+
 ### The history of a file
 
 Press `L` on a file — selected in a list, or open as a diff or whole — to read its history without leaving where you are: a panel opens over the view, with the commits that touched the file on one side and, for the one selected, its whole message and what it changed in that file on the other. Renames are followed. `Esc` closes it, and the view underneath has not moved.
@@ -133,7 +150,7 @@ A commit is read from where it stands: the history stops at the commit you are l
 
 Press `z` to wrap the long lines instead of cutting them, in the graph and in the code of a diff; press it again to cut them. In the graph, the branches and tags of a commit also wrap onto the next rows rather than ending in a `+N`, so a commit that carries many of them shows them all.
 
-Press `b` for the branch commands: `b` `f` opens the list of branches, to pick with `Space` the ones the graph shows (`v` checks all or none, `/` searches the list, `Enter` applies); `b` `o` shows or hides the remote branches, `b` `O` shows the remote branches only; `b` `t` shows or hides the tags; `b` `h` opens the branch hierarchy.
+Press `b` for the branch commands: `b` `f` opens the list of branches, to pick with `Space` the ones the graph shows (`v` checks all or none, `/` searches the list, `Enter` applies); `b` `o` shows or hides the remote branches, `b` `O` shows the remote branches only; `b` `t` shows or hides the tags; `b` `p` pins the branches above the graph, or not; `b` `h` opens the branch hierarchy.
 
 In the hierarchy, `y` copies the name of the branch under the cursor and `r` makes it the root of the tree, for the rest of the session — useful when the trunk of the repository is not one of `main`, `master`, `trunk` or `develop`, which is what the view takes as its root otherwise. Two branches on the same commit are shown side by side rather than one under the other, and among the branches of one level those that carry none come first.
 

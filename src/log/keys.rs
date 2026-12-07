@@ -210,6 +210,9 @@ pub(crate) fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
             if let Some((_, row)) = hit.fold_marks.iter().find(|(rect, _)| rect.contains(pos)) {
                 return Some(Action::ClickFold(*row));
             }
+            if let Some((_, row)) = hit.pins.iter().find(|(rect, _)| rect.contains(pos)) {
+                return Some(Action::ClickPin(*row));
+            }
             if hit.graph.contains(pos) {
                 // Sous la dernière ligne du graphe, il n'y a rien à ouvrir.
                 let row = *hit.graph_rows.get((mouse.row - hit.graph.y) as usize)?;
@@ -230,7 +233,7 @@ pub(crate) fn on_mouse(app: &App, mouse: MouseEvent) -> Option<Action> {
             // La fenêtre du fichier entier recouvre tout : la molette lui revient.
             if app.depth() == 4 || hit.pane.contains(pos) {
                 Some(Action::ScrollPane(delta))
-            } else if hit.graph.contains(pos) || hit.branches.contains(pos) {
+            } else if hit.graph.contains(pos) || hit.pinned.contains(pos) || hit.branches.contains(pos) {
                 Some(Action::ScrollGraph(delta))
             } else {
                 None

@@ -1105,7 +1105,7 @@ fn wrapping_also_wraps_the_labels() {
     // Le message du commit suit la dernière étiquette, sur sa rangée.
     assert!(second.contains("Commit 2") && !first.contains("Commit 2"), "{second}");
     // La rangée de plus porte le trait de la branche, mais ni hash ni auteur.
-    assert!(second.starts_with(" │") && !second.contains('·'), "{second}");
+    assert!(second.starts_with("  │") && !second.contains('·'), "{second}");
     // Elle appartient à la même ligne du graphe que la rangée du dessus.
     assert_eq!(app.hit.graph_rows[1], app.hit.graph_rows[2]);
     assert_eq!(app.hit.graph_rows[3], 2);
@@ -1156,7 +1156,7 @@ fn w_wraps_long_lines() {
     let start = column(&wrapped, first, "Message").unwrap();
     for y in first + 1..=last {
         let row = text(&wrapped, y);
-        assert!(row.starts_with(" │") && !row.contains("·"), "{row}");
+        assert!(row.starts_with("  │") && !row.contains("·"), "{row}");
         assert_eq!(row.chars().take_while(|c| !c.is_alphanumeric()).count() as u16, start, "{row}");
     }
     // Le repli se fait entre deux mots.
@@ -1446,14 +1446,14 @@ fn uncommitted_changes_head_the_graph() {
     println!("{view}");
     let lines: Vec<&str> = view.lines().collect();
     assert!(lines[0].trim_end().ends_with("4 commits"), "{}", lines[0]);
-    assert!(lines[2].starts_with(" ● ") && lines[2].trim_end().ends_with("- changes -"), "{}", lines[2]);
+    assert!(lines[2].starts_with("  ● ") && lines[2].trim_end().ends_with("- changes -"), "{}", lines[2]);
     // La puce et le nom sont en gris : plus clair sous la sélection, en retrait sinon.
     let greys = |app: &mut App| {
         let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
         terminal.draw(|frame| ui::draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
         let name = lines[2].chars().position(|c| c == '-').unwrap() as u16;
-        (buffer[(1, 2)].fg, buffer[(name, 2)].fg, buffer[(1, 3)].fg)
+        (buffer[(2, 2)].fg, buffer[(name, 2)].fg, buffer[(2, 3)].fg)
     };
     use ratatui::style::Color;
     assert_eq!(greys(&mut app), (Color::Gray, Color::Gray, Color::LightBlue));
@@ -1636,7 +1636,7 @@ fn search_filters_the_commits() {
     println!("{found}");
     let lines: Vec<&str> = found.lines().collect();
     assert!(lines[19].starts_with(" hash: ") && lines[19].trim_end().ends_with("1 match"), "{}", lines[19]);
-    assert!(lines[2].starts_with(" ● ") && lines[3].trim().is_empty());
+    assert!(lines[2].starts_with("  ● ") && lines[3].trim().is_empty());
 
     // Recherche en direct : sans Entrée, la liste suit la frappe après une courte pause.
     app.apply(Action::Search);
@@ -1702,39 +1702,41 @@ fn commit_styles_link_the_commits() {
     let mut app = App::new(Repo::open(&dir).unwrap(), false).unwrap();
     wait(&mut app, "historique", |app| app.log_done);
     let graph = |app: &mut App| -> Vec<String> {
-        screen(app, 110, 12).lines().skip(2).take(4).map(|l| l[..l.find(' ').map_or(0, |_| 12)].to_string()).collect()
+        screen(app, 110, 12).lines().skip(2).take(4).map(|l| l.chars().take(8).collect()).collect()
     };
 
     // Par défaut : une puce par commit. Dans la marge, le chevron du merge :
     // le commit de main qui le suit peut se ranger derrière lui.
     assert_eq!(app.node_style, NodeStyle::Dots);
-    assert!(graph(&mut app)[0].starts_with("\u{f107}◉─╮"));
+    assert!(graph(&mut app)[0].starts_with("\u{f107} ◉─╮"));
 
     // Chaque colonne active porte un fond d'une cellule, pas l'intervalle entre deux colonnes.
     let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
     terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
     let reset = buffer[(0, 3)].bg;
-    assert_eq!(buffer[(1, 3)].symbol(), "●");
-    assert_eq!(buffer[(3, 3)].symbol(), "│");
-    assert_ne!(buffer[(1, 3)].bg, reset);
-    assert_eq!(buffer[(2, 3)].bg, reset);
-    assert_eq!(buffer[(3, 3)].bg, buffer[(1, 3)].bg);
-    assert_ne!(buffer[(1, 2)].bg, buffer[(2, 2)].bg, "la bande reste visible sur la ligne sélectionnée");
+    assert_eq!(buffer[(2, 3)].symbol(), "●");
+    assert_eq!(buffer[(4, 3)].symbol(), "│");
+    // La marge : le chevron, puis un blanc qui le détache de la première puce.
+    assert_eq!((buffer[(0, 2)].symbol(), buffer[(1, 2)].symbol(), buffer[(2, 2)].symbol()), ("\u{f107}", " ", "◉"));
+    assert_ne!(buffer[(2, 3)].bg, reset);
+    assert_eq!(buffer[(3, 3)].bg, reset);
+    assert_eq!(buffer[(4, 3)].bg, buffer[(2, 3)].bg);
+    assert_ne!(buffer[(2, 2)].bg, buffer[(3, 2)].bg, "la bande reste visible sur la ligne sélectionnée");
 
     // Rail : la ligne ne s'interrompt jamais, la puce est accrochée à droite.
     app.apply(Action::CycleNodes);
     assert_eq!(app.node_style, NodeStyle::Rail);
     let rail = graph(&mut app);
     println!("{rail:#?}");
-    assert!(rail[0].starts_with("\u{f107}╭◉╮"), "{}", rail[0]);
-    assert!(rail[1].starts_with(" ├●│"), "{}", rail[1]);
-    assert!(rail[2].starts_with(" │ ├●"), "{}", rail[2]);
-    assert!(rail[3].starts_with(" ╰●╯"), "{}", rail[3]);
+    assert!(rail[0].starts_with("\u{f107} ╭◉╮"), "{}", rail[0]);
+    assert!(rail[1].starts_with("  ├●│"), "{}", rail[1]);
+    assert!(rail[2].starts_with("  │ ├●"), "{}", rail[2]);
+    assert!(rail[3].starts_with("  ╰●╯"), "{}", rail[3]);
 
     app.apply(Action::CycleNodes);
     assert_eq!(app.node_style, NodeStyle::Dots);
-    assert!(graph(&mut app)[0].starts_with("\u{f107}◉─╮"));
+    assert!(graph(&mut app)[0].starts_with("\u{f107} ◉─╮"));
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1750,13 +1752,13 @@ fn head_stands_out_in_the_graph() {
         let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
         terminal.draw(|frame| ui::draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
-        (buffer[(0, y)].bg, buffer[(1, y)].bg, buffer[(60, y)].bg)
+        (buffer[(0, y)].bg, buffer[(2, y)].bg, buffer[(60, y)].bg)
     };
 
     // La branche courante : puce pleine cerclée, étiquette « HEAD → nom ».
     let view = screen(&mut app, 110, 12);
     let lines: Vec<&str> = view.lines().collect();
-    assert!(lines[2].starts_with("▾◉─╮") && lines[2].contains("◀ HEAD → main  Merge"), "{view}");
+    assert!(lines[2].starts_with("▾ ◉─╮") && lines[2].contains("◀ HEAD → main  Merge"), "{view}");
     assert_eq!(view.matches('◉').count(), 1, "{view}");
     assert!(lines[4].contains("◀ feature  Travail"), "{view}");
 
@@ -2227,24 +2229,24 @@ fn the_history_of_a_file_opens_over_the_view() {
 /// ne doive rien à l'horloge :
 ///
 /// ```text
-/// ▾◉     main          Tidy the build
-///  ●                   Bump version
-/// ▾│ ●   feature/lint  Lint: report
-///  │ ●                 Lint: use the parser
-/// ▾├─●                 Merge main into feature/lint
-/// ▾●─┼─╮               Merge feature/parser
-///  ● │ │               Reader: buffer size
-///  │ ● │               Lint: config file
-/// ▾│ │ ● feature/parser Parser: recover from errors
-///  │ │ ●               Parser: tests
-///  ● │ │               Docs: usage
-///  │ ● │               Lint: rules
-///  │ │ ●               Parser: errors
-///  ●─╯ │               Fix the reader on empty files
-///  │   ●               Parser: grammar
-///  │   ●               Parser: tokens
-/// ▾●───╯ v0.1.0        Add the reader
-///  ●                   Initial skeleton
+/// ▾ ◉     main          Tidy the build
+///   ●                   Bump version
+/// ▾ │ ●   feature/lint  Lint: report
+///   │ ●                 Lint: use the parser
+/// ▾ ├─●                 Merge main into feature/lint
+/// ▾ ●─┼─╮               Merge feature/parser
+///   ● │ │               Reader: buffer size
+///   │ ● │               Lint: config file
+/// ▾ │ │ ● feature/parser Parser: recover from errors
+///   │ │ ●               Parser: tests
+///   ● │ │               Docs: usage
+///   │ ● │               Lint: rules
+///   │ │ ●               Parser: errors
+///   ●─╯ │               Fix the reader on empty files
+///   │   ●               Parser: grammar
+///   │   ●               Parser: tokens
+/// ▾ ●───╯ v0.1.0        Add the reader
+///   ●                   Initial skeleton
 /// ```
 fn make_branchy_repo(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gitlog-test-{name}-{}", std::process::id()));
@@ -2334,15 +2336,15 @@ fn a_branch_collapses_behind_its_first_commit() {
     let line = |view: &str, subject: &str| view.lines().find(|line| line.contains(subject)).map(str::to_string);
 
     // Un chevron en marge de chaque commit d'où un repli peut partir.
-    assert!(line(&view, "Parser: recover").unwrap().starts_with("▾│ │ ● "), "{view}");
-    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▾●─┼─╮"), "{view}");
-    assert!(line(&view, "Parser: tests").unwrap().starts_with(" │ │ ● "), "{view}");
+    assert!(line(&view, "Parser: recover").unwrap().starts_with("▾ │ │ ● "), "{view}");
+    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▾ ●─┼─╮"), "{view}");
+    assert!(line(&view, "Parser: tests").unwrap().starts_with("  │ │ ● "), "{view}");
     // Le trait d'un merge qui ne fait que croiser une branche ne l'y attache
     // pas : les commits de `lint` sous son merge peuvent se ranger derrière lui.
-    assert!(line(&view, "Merge main into feature/lint").unwrap().starts_with("▾├─●"), "{view}");
-    assert!(line(&view, "Lint: config file").unwrap().starts_with(" │ ● │"), "{view}");
+    assert!(line(&view, "Merge main into feature/lint").unwrap().starts_with("▾ ├─●"), "{view}");
+    assert!(line(&view, "Lint: config file").unwrap().starts_with("  │ ● │"), "{view}");
     // La branche part de ce commit, et s'arrête sur lui : rien ne s'y range.
-    assert!(line(&view, "Fix the reader").unwrap().starts_with(" ●─╯"), "{view}");
+    assert!(line(&view, "Fix the reader").unwrap().starts_with("  ●─╯"), "{view}");
     assert!(!view.contains('⊕') && !view.contains("collapsed"), "{view}");
 
     // Depuis le milieu de la branche : elle se replie en entier, le curseur
@@ -2354,17 +2356,17 @@ fn a_branch_collapses_behind_its_first_commit() {
     let view = screen(&mut app, 100, 24);
     // Le chevron fermé, la puce du repli, la pastille, et l'en-tête qui compte.
     let head = line(&view, "Parser: recover").unwrap();
-    assert!(head.starts_with("▸│ │ ⊕ ") && head.contains("◀ feature/parser   +4  Parser: recover"), "{view}");
+    assert!(head.starts_with("▸ │ │ ⊕ ") && head.contains("◀ feature/parser   +4  Parser: recover"), "{view}");
     assert!(view.lines().next().unwrap().contains("· 4 commits collapsed"), "{view}");
     for hidden in ["Parser: tests", "Parser: errors", "Parser: grammar", "Parser: tokens"] {
         assert!(!view.contains(hidden), "{hidden} est replié\n{view}");
     }
     // Les lignes des branches parallèles ne bougent pas : celle du repli les
     // longe en pointillé, jusqu'au commit d'où elle est partie.
-    assert!(line(&view, "Docs: usage").unwrap().starts_with(" ● │ ┆"), "{view}");
-    assert!(line(&view, "Lint: rules").unwrap().starts_with(" │ ● ┆"), "{view}");
-    assert!(line(&view, "Fix the reader").unwrap().starts_with(" ●─╯ ┆"), "{view}");
-    assert!(line(&view, "Add the reader").unwrap().starts_with("▾●───╯"), "{view}");
+    assert!(line(&view, "Docs: usage").unwrap().starts_with("  ● │ ┆"), "{view}");
+    assert!(line(&view, "Lint: rules").unwrap().starts_with("  │ ● ┆"), "{view}");
+    assert!(line(&view, "Fix the reader").unwrap().starts_with("  ●─╯ ┆"), "{view}");
+    assert!(line(&view, "Add the reader").unwrap().starts_with("▾ ●───╯"), "{view}");
 
     // Le curseur ne s'arrête que sur ce qu'on voit.
     press(&mut app, "j");
@@ -2389,7 +2391,7 @@ fn a_branch_collapses_behind_its_first_commit() {
     press(&mut app, "c");
     assert_eq!(app.flash(), Some("1 commit collapsed"));
     let view = screen(&mut app, 100, 24);
-    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▸⊕─┼─╮") && view.contains(" +2  Merge feature/parser"), "{view}");
+    assert!(line(&view, "Merge feature/parser").unwrap().starts_with("▸ ⊕─┼─╮") && view.contains(" +2  Merge feature/parser"), "{view}");
     assert!(view.contains("Merge main into feature/lint") && view.contains("Fix the reader"), "{view}");
     assert!(!view.contains("Reader: buffer size") && !view.contains("Lint: use the parser"), "{view}");
     assert!(view.lines().next().unwrap().contains("· 3 commits collapsed"), "{view}");
@@ -2424,8 +2426,11 @@ fn a_branch_collapses_behind_its_first_commit() {
     let graph = app.hit.graph;
     click(&mut app, graph.x, screen_row(&view, "Parser: recover"));
     assert_eq!((app.folds.hidden_count(), app.selected), (4, 0));
-    // À côté du chevron, c'est le commit qu'on choisit.
+    // Le blanc qui suit le chevron en fait partie ; au-delà, c'est le commit qu'on choisit.
     click(&mut app, graph.x + 1, screen_row(&view, "Parser: recover"));
+    assert_eq!((app.folds.hidden_count(), app.selected), (0, 0));
+    click(&mut app, graph.x, screen_row(&view, "Parser: recover"));
+    click(&mut app, graph.x + 2, screen_row(&view, "Parser: recover"));
     assert_eq!((app.folds.hidden_count(), here(&mut app).as_str()), (4, "Parser: recover from errors"));
     let view = screen(&mut app, 100, 24);
     let chip = view.lines().find(|line| line.contains(" +4 ")).unwrap();
@@ -2647,7 +2652,7 @@ fn a_fold_grows_with_the_history_being_read() {
     }
     let view = screen(&mut app, 100, 24);
     let lines: Vec<&str> = view.lines().collect();
-    assert!(lines[2].starts_with("▸⊕") && lines[2].contains(" +2,499  Commit 5000"), "{view}");
+    assert!(lines[2].starts_with("▸ ⊕") && lines[2].contains(" +2,499  Commit 5000"), "{view}");
     assert!(lines[3].contains("◇ milieu") && lines[3].contains("Commit 2500") && lines[4].contains("Commit 2499"), "{view}");
     assert_eq!(app.folds.hidden_count(), 2499);
     // `G` : la fin de l'historique, par-dessus le repli, puis retour d'un pas.
@@ -2680,23 +2685,23 @@ fn branches_scrolled_out_of_sight_stay_pinned() {
     // La pointe de main passe au-dessus : elle garde une rangée, dans sa colonne.
     app.apply(Action::ScrollGraph(1));
     let view = rows(&mut app);
-    assert_eq!(view[0], " ○             ◀ HEAD → main");
-    assert!(view[1].starts_with(" ●     ") && view[1].contains("Bump version"), "{view:#?}");
+    assert_eq!(view[0], "  ○             ◀ HEAD → main");
+    assert!(view[1].starts_with("  ●     ") && view[1].contains("Bump version"), "{view:#?}");
     assert_eq!((app.graph_height, app.hit.pinned.height, app.hit.graph.y), (11, 1, 3));
 
     // Trois branches descendent dans la vue : chacune sa rangée, de gauche à
     // droite, et les colonnes continuent dessous comme dans le graphe.
     app.apply(Action::ScrollGraph(8));
     let view = rows(&mut app);
-    assert_eq!(view[0], " ○             ◀ HEAD → main");
-    assert_eq!(view[1], " │ ○           ◀ feature/lint");
-    assert_eq!(view[2], " │ │ ○         ◀ feature/parser");
-    assert!(view[3].starts_with(" │ │ ● ") && view[3].contains("Parser: tests"), "{view:#?}");
+    assert_eq!(view[0], "  ○             ◀ HEAD → main");
+    assert_eq!(view[1], "  │ ○           ◀ feature/lint");
+    assert_eq!(view[2], "  │ │ ○         ◀ feature/parser");
+    assert!(view[3].starts_with("  │ │ ● ") && view[3].contains("Parser: tests"), "{view:#?}");
     // Le tag n'est pas une branche, et la branche qui a rejoint main n'est plus épinglée.
     app.apply(Action::ScrollGraph(8));
     let view = rows(&mut app);
-    assert!(view[0].starts_with(" ○ ") && view[0].ends_with("◀ HEAD → main") && !view[1..].concat().contains('○'), "{view:#?}");
-    assert!(view[1].starts_with(" ● ") && view[1].contains("Initial skeleton"), "{view:#?}");
+    assert!(view[0].starts_with("  ○ ") && view[0].ends_with("◀ HEAD → main") && !view[1..].concat().contains('○'), "{view:#?}");
+    assert!(view[1].starts_with("  ● ") && view[1].contains("Initial skeleton"), "{view:#?}");
 
     // Le curseur qui descend reste à l'écran quand une rangée de plus s'épingle.
     app.apply(Action::Top);
@@ -2736,9 +2741,9 @@ fn branches_scrolled_out_of_sight_stay_pinned() {
     app.apply(Action::Top);
     app.apply(Action::ScrollGraph(9));
     let view = rows(&mut app);
-    assert_eq!(view[0], " ○   │         ◀ HEAD → main");
-    assert_eq!(view[1], " │ ○ │         ◀ feature/lint");
-    assert!(view[2].starts_with(" │ │ ● ") && view[2].contains("Parser: tests"), "{view:#?}");
+    assert_eq!(view[0], "  ○   │         ◀ HEAD → main");
+    assert_eq!(view[1], "  │ ○ │         ◀ feature/lint");
+    assert!(view[2].starts_with("  │ │ ● ") && view[2].contains("Parser: tests"), "{view:#?}");
 
     // `b` `p` : la section se retire, et revient.
     press(&mut app, "bp");
@@ -2770,8 +2775,8 @@ fn pinned_branches_never_take_more_than_a_third() {
     // Sept rangées pour le graphe : deux au plus pour la section.
     app.apply(Action::ScrollGraph(9));
     let view: Vec<String> = screen(&mut app, 100, 9).lines().skip(2).map(|line| line.trim_end().to_string()).collect();
-    assert_eq!(view[0], " ○   │         ◀ HEAD → main");
-    assert_eq!(view[1], " │ ○ │         ◀ feature/lint  +1 more");
+    assert_eq!(view[0], "  ○   │         ◀ HEAD → main");
+    assert_eq!(view[1], "  │ ○ │         ◀ feature/lint  +1 more");
     assert!(view[2].contains("Parser: tests"), "{view:#?}");
     assert_eq!((app.graph_height, app.hit.pins.len()), (5, 2));
 

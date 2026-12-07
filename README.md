@@ -71,31 +71,31 @@ Press `H` in the graph to jump to the HEAD commit, without opening it.
 A graph with many branches is long to read. Press `c` on a commit to collapse its branch: the commits that follow it on the same line are put away behind the first of them, which stays on screen. `c` on that commit expands it again, and `C` expands everything.
 
 ```text
-▾●─┼─╮ Merge feature/parser
- ● │ │ Reader: buffer size
- │ ● │ Lint: config file
-▾│ │ ● ◀ feature/parser  Parser: recover from errors
- │ │ ● Parser: tests
- ● │ │ Docs: usage
- │ ● │ Lint: rules
- │ │ ● Parser: errors
- ●─╯ │ Fix the reader on empty files
- │   ● Parser: grammar
- │   ● Parser: tokens
-▾●───╯ ◇ v0.1.0  Add the reader
+▾ ●─┼─╮ Merge feature/parser
+  ● │ │ Reader: buffer size
+  │ ● │ Lint: config file
+▾ │ │ ● ◀ feature/parser  Parser: recover from errors
+  │ │ ● Parser: tests
+  ● │ │ Docs: usage
+  │ ● │ Lint: rules
+  │ │ ● Parser: errors
+  ●─╯ │ Fix the reader on empty files
+  │   ● Parser: grammar
+  │   ● Parser: tokens
+▾ ●───╯ ◇ v0.1.0  Add the reader
 ```
 
 and, after `c` anywhere on `feature/parser`:
 
 ```text
-▾●─┼─╮ Merge feature/parser
- ● │ │ Reader: buffer size
- │ ● │ Lint: config file
-▸│ │ ⊕ ◀ feature/parser  +4  Parser: recover from errors
- ● │ ┆ Docs: usage
- │ ● ┆ Lint: rules
- ●─╯ ┆ Fix the reader on empty files
-▾●───╯ ◇ v0.1.0  Add the reader
+▾ ●─┼─╮ Merge feature/parser
+  ● │ │ Reader: buffer size
+  │ ● │ Lint: config file
+▸ │ │ ⊕ ◀ feature/parser  +4  Parser: recover from errors
+  ● │ ┆ Docs: usage
+  │ ● ┆ Lint: rules
+  ●─╯ ┆ Fix the reader on empty files
+▾ ●───╯ ◇ v0.1.0  Add the reader
 ```
 
 A fold shows in four places. Its commit wears `⊕` instead of `●`, a chip in the colour of the branch says how many commits it puts away (`+4`), a chevron stands in the margin, and where rows of other branches run alongside, the line of the folded branch turns dotted (`┆`): commits are hidden along it. The header adds them all up — `4 commits collapsed` — so a graph that does not show everything says so.
@@ -119,12 +119,12 @@ The cursor only stops on what is shown. Folds last for the session: they are fou
 Scroll down, and the label of a branch leaves by the top while its commits are still on screen. So each branch whose line comes down into the view keeps a row above the graph, pinned there:
 
 ```text
- ○             ◀ HEAD → main
- │ ○           ◀ feature/lint
- │ │ ○         ◀ feature/parser
- │ │ ● 8e23bc7 Parser: tests
- ● │ │ 847ea9e Docs: usage
- │ ● │ ff385bd Lint: rules
+  ○             ◀ HEAD → main
+  │ ○           ◀ feature/lint
+  │ │ ○         ◀ feature/parser
+  │ │ ● 8e23bc7 Parser: tests
+  ● │ │ 847ea9e Docs: usage
+  │ ● │ ff385bd Lint: rules
 ```
 
 The section reads like the graph it sits on: a hollow bullet in the column of the branch — its commit is further up — the label where commits wear theirs, and the columns going on underneath. The label is that of the nearest commit above, on the same line, that carries a branch; a tag is not a branch and is not pinned. A line with no branch on it — one deleted after its merge — only passes through.

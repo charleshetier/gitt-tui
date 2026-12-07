@@ -58,6 +58,9 @@ const FOLDED: &str = "\u{f105}";
 const FOLDED_PLAIN: &str = "▸";
 const UNFOLDED: &str = "\u{f107}";
 const UNFOLDED_PLAIN: &str = "▾";
+/// Marge du graphe : la colonne des chevrons, puis un blanc qui les détache des
+/// puces de la première colonne.
+const GUTTER: u16 = 2;
 /// Puce d'un commit qui en range d'autres derrière lui, à la place de « ● ».
 const FOLD_NODE: &str = "⊕";
 /// Trait d'une branche le long de ses commits repliés, à la place de « │ ».
@@ -301,7 +304,7 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
     // Dans un volet étroit, le hash et l'auteur cèdent la place au message.
     let show_hash = area.width >= 60;
     let show_meta = area.width >= 90;
-    let hash_x = area.x + 1 + graph_w + 1;
+    let hash_x = area.x + GUTTER + graph_w + 1;
     let text_x = if show_hash { hash_x + 8 } else { hash_x };
     let now = now_secs();
 
@@ -321,7 +324,7 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
                 // Épinglée plus haut, ou sans étiquette : elle ne fait que passer.
                 _ => ("│", style),
             };
-            put(buf, area.x + 1 + cell_index as u16, y, end, glyph, style);
+            put(buf, area.x + GUTTER + cell_index as u16, y, end, glyph, style);
         }
         if let Some(labels) = app.labels.get(&app.store.oid(row)) {
             let shows = |label: &Label| label.kind != RefKind::Tag && app.shows(label);
@@ -367,7 +370,8 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
         };
         if let Some((chevron, style)) = chevron {
             put(buf, area.x, y, end, chevron, style);
-            app.hit.fold_marks.push((Rect::new(area.x, y, 1, 1), row));
+            // Le blanc qui suit le chevron en fait partie : la cible est plus large.
+            app.hit.fold_marks.push((Rect::new(area.x, y, GUTTER, 1), row));
         }
         // Branches repliées qui longent cette ligne : leur trait passe en
         // pointillé, des commits s'y cachent. Sous un repli, la sienne aussi.
@@ -383,7 +387,7 @@ fn draw_graph_rows(buf: &mut Buffer, app: &mut App, area: Rect) -> (usize, bool)
             (None, false) => "●",
         };
         let cells = app.store.cells(row);
-        draw_graph_row(buf, area.x + 1, y, end, cells, graph_w as usize, (nodes, node), (lane_bg, tint), &dotted);
+        draw_graph_row(buf, area.x + GUTTER, y, end, cells, graph_w as usize, (nodes, node), (lane_bg, tint), &dotted);
         // Branches qui descendent vers la ligne suivante : elles longent une ligne repliée.
         let lanes: Vec<Cell> = cells.iter().take(graph_w as usize).copied().collect();
         let below = Below { area, end, bottom, row_bg, cells: &lanes, lane_bg, dotted: &dotted_below };
@@ -482,7 +486,7 @@ impl Below<'_> {
         if let Some(bg) = self.row_bg {
             buf.set_style(Rect::new(self.area.x, y, self.area.width, 1), Style::new().bg(bg));
         }
-        draw_graph_below(buf, self.area.x + 1, y, self.end, self.cells, self.lane_bg, self.dotted);
+        draw_graph_below(buf, self.area.x + GUTTER, y, self.end, self.cells, self.lane_bg, self.dotted);
     }
 
     /// Il reste de la place sous la rangée `y`.

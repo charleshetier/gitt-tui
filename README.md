@@ -3,8 +3,8 @@
 Git tools for the terminal, built on one shared core. The suite is named `gitt`, and each tool is a command of its own:
 
 - `gitlog`: an interactive git graph. Browse the history of every branch, open a commit to see its files, then the diff of a file.
-- `gitchange`: the changes that are not committed yet. It opens straight on the list of changed files, then the diff of a file, then the whole file: the same views as `gitlog`, without the graph.
-- `gitmerge`: the conflicted files of a merge, a rebase or a cherry-pick, one at a time, on three columns: ours on the left, theirs on the right, and in the middle the result, which you edit.
+- `gitchange`: the changes that are not committed yet. It opens straight on the list of changed files, then the diff of a file, then the whole file: the same views as `gitlog`, without the graph. During a merge, it shows what you resolved.
+- `gitmerge`: the conflicted files of a merge, a rebase or a cherry-pick, one at a time, on three columns: ours on the left, theirs on the right, and in the middle the result, which you edit. A model can propose a resolution, in the block and in the other files it involves; you review every line before it counts.
 
 ## Install
 
@@ -42,6 +42,18 @@ Press `?` inside any of the tools for the list of shortcuts, or run it with `--h
 A key means the same thing in the three tools. `j` `k` `h` `l` double the arrows. `n` and `N` go to the next and previous thing to look at in the code: a change in a diff, a conflict in `gitmerge`, a match while a search is on. `Tab` and `Shift+Tab` go to the neighbour one level up without leaving the view: the next commit from a list of files, the next file from a diff. `/` searches, `z` wraps the long lines, `y` copies, and the next key says what, `R` reads again from git, `q` and `Esc` go back. `V` selects — lines of a diff to copy, commits of a branch in the graph — and `Ctrl+V` pastes into a search.
 
 `gitchange` compares the working tree and the index to HEAD, and lists the untracked files too. `Enter` opens the diff of a file, `Enter` again the whole file; `R` reads the changes again. The selection with the mouse, the search with `/` and the wrapping with `z` work as in `gitlog`; what belongs to the graph (commit search, branch commands, `H`) is not there.
+
+**What a merge resolved.** While a merge, a rebase or a cherry-pick waits on conflicts, "what differs from HEAD" is everything the other branch brings, and the question before concluding is another one: *what did I decide?* `gitchange` then opens on the answer — `Resolution of the merge: release` — and compares the working tree to what git merged on its own. A file git merged cleanly is not listed. A conflict you settled is, with what you made of it. And so is a file the merge never stopped on but that you changed to follow a conflict: code one side had moved there, a call site, a test. That last kind is the one a review of the conflicted files alone never shows.
+
+```text
+ Resolution of the merge: release
+ what you resolved, compared to what git merged on its own · m: all changes since HEAD
+ 2 files changed                                                    +7  −16
+ M nextjs/src/app/api/search/route.ts                               +0  −14
+ M nextjs/src/lib/search/sort.ts                                    +7   −2
+```
+
+`m` goes to all changes since HEAD and back, and `R` notices a merge that started or ended meanwhile. The comparison rests on `AUTO_MERGE`, the tree git keeps of its own merge, conflict markers included: the `ort` strategy writes it, the default one since git 2.34. Without it — an older git, a `stash pop` — the list is the usual one, against HEAD. On the command line the same view is `git diff AUTO_MERGE`, and after the commit `git show --remerge-diff`.
 
 A click selects, `Enter` opens. Clicking a commit in the graph, or a file in a list, moves the selection there and opens nothing: the next level is one `Enter` away, as it is from the keyboard. Only a detail that is already open follows the click — with the files of a commit on screen, clicking another commit shows its files — and from a diff, a click on a commit goes back to that detail.
 
@@ -181,6 +193,20 @@ Without a system clipboard — a remote session, a terminal with no display serv
 
 `/` searches the result, `z` wraps the long lines and `R` reads the conflicts again from git, as in the other tools.
 
+**A file beside the conflicts.** A conflict is not always resolved where it stands. When one side moved the code the other side changed, the block keeps the call and the change belongs in the file the code went to — a file the merge does not stop on. `f` opens any file of the repository beside the conflicted ones: type a few letters of its path, in any order, the list follows, the arrows or `Tab` choose and `Enter` opens.
+
+```text
+─ ours · develop ───────────────────┬─ file · nextjs/src/lib/search/sort.ts ────── not saved ─
+  4   }                             │  4   }
+  5   if (index === "data") {      »│  5   if (index === "data" || !index) {
+  6     return { sort: [name] };    │  6     return { sort: [sortRank, name] };
+  7   }                             │  7   }
+```
+
+It shows on two columns: ours — HEAD — on the left, and the file as it is on the disk, which you edit exactly as you edit a result. There is no right column: what the merge brought into the file is already there, and shows as a change against ours. An edit faces the lines it replaces; `>` puts ours back, `<` the file of the disk, `u` undoes, `Ctrl+S` writes and `S` writes and stages. `Tab` and `Shift+Tab` walk the conflicts and the files beside them alike.
+
+So the hand-made version of *the code moved* stays in one tool: `y<` on the conflict copies what theirs wrote, `f` goes to the file, `p` pastes it there. A file you opened and left alone waits for nothing. One you edited is the next stop of `S`, and holds the *all is resolved* until it is staged: the merge commit would leave without it otherwise. When everything is settled, [`gitchange`](#use) shows what you decided, across all the files, before `git commit` concludes.
+
 **What each side did.** `L` opens [the history](#the-history-of-a-file) of what the cursor is on, cut in two: **Ours** and **Theirs**, each with the commits of its branch since the common ancestor. On a conflict or a changed block, these are the commits that touched *those lines* — usually one or two a side, which is the whole question of a conflict: who changed this, and why. Read the messages, look at what each commit did to the block, then decide. `Tab` widens to everything each side did to the file. A side that has no line in the block — it removed them, or never had them — falls back to the history of the file, and says so. Outside a change, the panel shows the file. Reading it changes nothing, and stays open to you while the model works or a proposal waits.
 
 ### Asking a model
@@ -193,20 +219,32 @@ While it works, the block belongs to it: its result turns violet, a spinner runs
 
 - `Enter` keeps it. It becomes an edit like any other, and `u` undoes it.
 - `Esc` refuses it: the result goes back to what it was, and `u` brings the proposal back if you change your mind.
-- `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere, a file the change should follow — and what it read to say so.
+- `e` shows why: what each side wanted, what the model could not check itself — a call site elsewhere — the changes it asks in other files, and what it read to say so. The status bar says when there is something to check, so it is not found out after the fact.
 - `Tab` cycles through its other ideas, when the choice depends on something only you know. Each one lands in the result in turn, so you compare the code, not the description.
 - `Alt+M` again, on a proposal, refuses it and asks afresh.
 - `Alt+N` adds a note before asking: *keep their rewrite*, *this helper moved to util.rs*, *answer in French*.
 
+**A change elsewhere.** When the model finds that the code one side changed now lives in another file, the lines of the block are only half of the resolution, and a note saying *remember to change sort.ts* is the half that gets lost. So a proposal can carry the other half: for each place, the file, the lines to replace and the lines that replace them. It is still a proposal — the model has no tool that writes — and it is checked before it reaches you: the file must exist and not be in conflict itself, and the lines to replace must be in it once and only once. A change that does not hold goes back to the model, with the reason. If its second try does not hold either, the block is proposed without it, and what failed is told under *To check* rather than applied half-way.
+
+The status bar announces it — `proposal (high) · +1 elsewhere` — and `e` lists each one with its size and its reason. Then they are judged like the blocks, one at a time and each in its own file:
+
+- `Enter` on the block keeps its lines and takes you to what it asks elsewhere: the other file opens [beside the conflicts](#gitmerge), the proposed lines in violet in the middle, the lines they replace on the left. It is a diff, in the columns you already read.
+- `Enter` keeps that change, `Esc` refuses it and the file is what it was; `n` and `N` look at the others first, `Alt+Enter` keeps everything left.
+- Refusing the block refuses what it asked elsewhere: the change has no reason left. A file opened for the review, and where nothing was kept, closes with it.
+- `Tab` still cycles the other ideas of the block; the changes elsewhere go with the proposal as a whole, and each is yours to refuse.
+- Keeping the block and refusing its change elsewhere is allowed — you may want to write it yourself — but the result may not hold without it. The message says which file was left alone, and `S` asks once before it stages.
+
+Nothing is written during the review. A change you kept is an edit in a file open beside the conflicts: not saved yet, `u` undoes it there, and it is the next stop of `S`. Several changes in one file keep their places whatever you decide of each. If the file moved under the model — you edited it meanwhile — the change that no longer fits is not applied: it joins *To check* in `e`, with what it was meant to do.
+
 **Several conflicts in one request.** Two conflicts of a file usually have one cause — a rename, a changed signature — and a model that sees them together resolves them better, and for less, than two requests that each rediscover it. So `Alt+M` asks about every pending conflict a `v` or `V` selection crosses, and `Alt+Shift+M` about all those of the file, as `M` follows `m`; `Alt+Shift+N` is the note for the whole file. They go out numbered, in a single conversation: the model looks once, then proposes block by block. One request carries eight blocks at most; past that the wait grows and the answers lose their edge, and the tool says so instead of sending.
 
-The proposals come back together and are judged one at a time. The status bar says which one you are on — `block 2/3` — and the cursor goes to it; `Enter` keeps it and moves to the next, `Esc` hands that one block back to its conflict without touching the others, `n` and `N` look at another before deciding, and `Alt+Enter` keeps all that are left. If the model stopped halfway, what it did propose is still yours to judge, and the tool says how many are missing. `u` undoes the whole review in one step.
+The proposals come back together and are judged one at a time, each followed by what it asks elsewhere. The status bar says which one you are on — `block 2/3` — and the cursor goes to it; `Enter` keeps it and moves to the next, `Esc` hands that one block back to its conflict without touching the others, `n` and `N` look at another before deciding, and `Alt+Enter` keeps all that are left. If the model stopped halfway, what it did propose is still yours to judge, and the tool says how many are missing. `u` undoes the whole review in one step.
 
 **Reading its mind.** A model that thinks for two minutes and a model that is stuck look the same from a spinner. `Alt+R` opens the journal of the request: what the model tells itself as it comes, what it answers, each tool it calls and what came back, each proposal — and the ones sent back to it — and, after every round, the tokens in and out and why the round ended. The panel follows the end while the model works; `j` `k`, the arrows, `PgUp` `PgDn` and `g` scroll back, `G` follows the end again, `Esc` or `Alt+R` closes it. The request goes on underneath, and `Esc` once more gives it up.
 
 The journal outlives the request, which is when it is needed most: `Alt+R` shows the last one until the next is asked, with how it ended. A request that fails says so in the message line and points there. The case worth knowing is the token limit: a thinking model can spend its whole answer reasoning and never reach the tool call, and the journal then ends with *the answer was cut at the token limit after 32768 tokens, all of them spent thinking* — raise `limit.output`, or make it think less (a lighter `chat_template_kwargs`, a lower reasoning budget). A model that refuses, a provider that returns an error, a server that goes silent: each ends the journal in its own words.
 
-While proposals are open nothing else writes to the result: each idea you try is laid over the result as it was before, and an edit made in between would be lost without a word. Decide, then edit.
+While proposals are open nothing else writes to the result, in the conflicted file or beside it: each idea you try is laid over the result as it was before, and an edit made in between would be lost without a word. Decide, then edit.
 
 The conversation stops as soon as the model proposes, and after eight rounds of reading without an answer it is given up — two more for each further block, twenty at most. No clock cuts a round short: a model may think as long as it keeps sending something, and only a server silent for five minutes, or one that does not answer the connection within twenty seconds, is given up on. While it works the tool stays readable: move, search, copy, change file.
 
@@ -216,7 +254,7 @@ A terminal sends `Alt+M` as an escape sequence, which every terminal of Linux an
 
 The call goes through `curl`, which every system has and which honours `HTTPS_PROXY` and the certificate authorities of the system — what a company proxy needs. The suite gained no HTTP dependency for this. The answer is asked as a stream, which is what feeds the journal as the model thinks; a server that ignores the request and answers in one piece is read all the same, and `"stream": false` in the options of the model turns the stream off where a gateway cannot carry it — the journal then fills round by round instead of word by word.
 
-What it does not do yet: a file deleted on one side, a binary file and a file that is not UTF-8 are listed but have to be settled with git; the result always starts from the versions git keeps in its index, so hand edits already made in the conflicted file are not picked up (a message says so); and there is no selection with the mouse in this tool.
+What it does not do yet: a change elsewhere replaces lines of a file that exists — the model cannot propose a new file, nor a change in a file that is itself in conflict, and says so in its notes instead; a file deleted on one side, a binary file and a file that is not UTF-8 are listed but have to be settled with git; the result always starts from the versions git keeps in its index, so hand edits already made in the conflicted file are not picked up (a message says so); and there is no selection with the mouse in this tool.
 
 ## Display
 
@@ -255,11 +293,11 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `root` `copy` `select-lines` `collapse` `expand-all` `history` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `resolution` `root` `copy` `select-lines` `collapse` `expand-all` `history` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 
-`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning` `history`
+`quit` `up` `down` `top` `bottom` `next-conflict` `previous-conflict` `next-change` `previous-change` `take-ours` `take-theirs` `keep` `merge` `merge-all` `stage` `refresh` `wrap` `copy-line` `paste` `paste-before` `select` `select-lines` `find` `help` `left` `right` `line-start` `line-end` `first-word` `word-next` `word-previous` `word-end` `insert` `append` `insert-line-start` `append-line-end` `open-below` `open-above` `delete-char` `delete-line` `undo` `propose` `propose-all` `propose-with-a-note` `propose-all-with-a-note` `reasoning` `history` `open-file`
 
 `copy` is the key that opens the copy menu; pressed twice it still copies the line, wherever you put it. The keys inside a menu — those of `s`, `b` and `y` — and inside the history panel do not move.
 

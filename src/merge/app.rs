@@ -8,7 +8,7 @@ use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
 
 use crate::ai::brief::{self, Block, Conflict};
-use crate::ai::{self, Ask, Journal, Proposal};
+use crate::ai::{self, Ask, Elsewhere, Journal, Proposal};
 use crate::kit::edit::{self, Edit, Entry, Keys, Mode};
 use crate::kit::find::Needle;
 use crate::kit::git::Repo;
@@ -86,6 +86,10 @@ pub struct Sheet {
     pub staged: bool,
     /// Le fichier de travail avait déjà été retouché à la main.
     pub edited: bool,
+    /// Fichiers où une proposition gardée ici demandait une modification qu'on
+    /// a refusée : le résultat ne tient peut-être pas sans elle, et `S` le
+    /// rappelle une fois avant de remettre le fichier à git.
+    pub owed: Vec<String>,
     /// Teintes des trois colonnes : la nôtre, le résultat, celle qui arrive.
     pub tints: [Tinter; 3],
     pub find: Option<Find>,
@@ -120,6 +124,7 @@ impl Sheet {
             saved: false,
             staged: false,
             edited: versions.edited,
+            owed: Vec::new(),
             tints: [tinter(), tinter(), tinter()],
             find: None,
         }
@@ -356,6 +361,8 @@ pub struct HitMap {
 pub enum Confirm {
     Quit,
     Reload,
+    /// Remettre à git un résultat dont une modification demandée ailleurs a été refusée.
+    Stage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,24 +490,93 @@ pub struct Item {
     pub verdict: Verdict,
 }
 
-/// Des propositions à l'examen, une par bloc. Elles sont déjà dans le résultat,
-/// en violet, mais rien n'est décidé : `Entrée` garde celle qu'on regarde,
-/// `Échap` rend à son bloc le résultat d'avant, et l'on passe à la suivante.
+/// Une modification qu'une proposition demande dans un autre fichier, et ce
+/// qu'on en a décidé. Elle se juge comme une proposition : elle est dans le
+/// résultat de ce fichier, ouvert à côté des conflits, en violet, face aux
+/// lignes qu'elle remplace.
+pub struct Follow {
+    pub edit: Elsewhere,
+    /// La proposition qui la demande, parmi celles de l'examen.
+    pub from: usize,
+    /// Le fichier où elle se fait.
+    pub file: usize,
+    /// Rang de sa première ligne dans le résultat de ce fichier, avant l'examen.
+    line: usize,
+    /// Le bloc qu'elle y occupe, tant qu'elle n'est pas refusée.
+    pub seg: Option<usize>,
+    pub verdict: Verdict,
+}
+
+/// Ce qu'on regarde pendant l'examen : la proposition d'un bloc, ou une
+/// modification qu'elle demande ailleurs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Block(usize),
+    Follow(usize),
+}
+
+/// Un fichier d'à côté tel qu'il était avant l'examen : on en repart à chaque
+/// fois, et on le rend tel quel si rien n'y est gardé.
+struct Before {
+    file: usize,
+    segs: Snapshot,
+    row: usize,
+    col: usize,
+    dirty: bool,
+    staged: bool,
+}
+
+/// Des propositions à l'examen, une par bloc, chacune suivie de ce qu'elle
+/// demande ailleurs. Elles sont déjà dans le résultat, en violet, mais rien
+/// n'est décidé : `Entrée` garde celle qu'on regarde, `Échap` rend à son bloc
+/// le résultat d'avant, et l'on passe à la suivante.
 pub struct Review {
     pub items: Vec<Item>,
-    /// Celle qu'on regarde.
+    pub follows: Vec<Follow>,
+    /// L'ordre de l'examen : chaque proposition, puis ce qu'elle demande ailleurs.
+    order: Vec<Slot>,
+    /// Celle qu'on regarde, dans cet ordre.
     pub at: usize,
     pub file: usize,
     /// Le résultat d'avant toute proposition : on en repart à chaque fois.
     before: (Snapshot, usize, usize),
+    beside: Vec<Before>,
+    /// Les fichiers à partir de ce rang ont été ouverts pour l'examen : ceux
+    /// où rien ne reste se referment avec lui.
+    opened_from: usize,
     /// Le panneau des raisons est ouvert.
     pub explain: bool,
 }
 
 impl Review {
-    /// La proposition qu'on regarde.
+    pub fn slot(&self) -> Slot {
+        self.order[self.at]
+    }
+
+    /// La proposition qu'on regarde ; devant une modification faite ailleurs,
+    /// celle qui la demande.
     pub fn item(&self) -> &Item {
-        &self.items[self.at]
+        match self.slot() {
+            Slot::Block(at) => &self.items[at],
+            Slot::Follow(at) => &self.items[self.follows[at].from],
+        }
+    }
+
+    /// La modification faite ailleurs qu'on regarde, si c'en est une.
+    pub fn follow(&self) -> Option<&Follow> {
+        match self.slot() {
+            Slot::Follow(at) => self.follows.get(at),
+            Slot::Block(_) => None,
+        }
+    }
+
+    /// Ce que la proposition qu'on regarde demande ailleurs.
+    pub fn follows_of_item(&self) -> impl Iterator<Item = &Follow> + '_ {
+        let from = match self.slot() {
+            Slot::Block(at) => at,
+            Slot::Follow(at) => self.follows[at].from,
+        };
+        self.follows.iter().filter(move |follow| follow.from == from)
     }
 
     /// Les idées de la proposition qu'on regarde, celle de tête comprise : ce
@@ -514,16 +590,60 @@ impl Review {
         self.item().idea.map_or(0, |at| at + 1) + 1
     }
 
-    /// Les blocs dont la proposition attend encore son sort.
-    pub fn open(&self) -> impl Iterator<Item = usize> + '_ {
-        self.items.iter().filter(|item| item.verdict == Verdict::Open).map(|item| item.seg)
+    /// Il y a plus d'une chose à juger : `n` et `N` passent de l'une à l'autre.
+    pub fn several(&self) -> bool {
+        self.order.len() > 1
     }
 
-    /// La proposition encore à juger la plus proche, dans un sens ou l'autre,
-    /// en faisant le tour.
+    /// Rang de ce qu'on regarde parmi ses pareils, et leur nombre : le bloc 2
+    /// sur 3, la deuxième modification faite ailleurs sur deux.
+    pub fn position(&self) -> (usize, usize) {
+        match self.slot() {
+            Slot::Block(at) => (at + 1, self.items.len()),
+            Slot::Follow(at) => (at + 1, self.follows.len()),
+        }
+    }
+
+    fn verdict(&self, slot: Slot) -> Verdict {
+        match slot {
+            Slot::Block(at) => self.items[at].verdict,
+            Slot::Follow(at) => self.follows[at].verdict,
+        }
+    }
+
+    fn set(&mut self, slot: Slot, verdict: Verdict) {
+        match slot {
+            Slot::Block(at) => self.items[at].verdict = verdict,
+            Slot::Follow(at) => self.follows[at].verdict = verdict,
+        }
+    }
+
+    /// Le fichier où se trouve ce qu'on regarde.
+    fn shown_file(&self) -> usize {
+        self.follow().map_or(self.file, |follow| follow.file)
+    }
+
+    /// Les blocs d'un fichier dont la proposition attend encore son sort.
+    pub fn open_in(&self, file: usize) -> impl Iterator<Item = usize> + '_ {
+        let blocks = self.items.iter().filter(move |item| file == self.file && item.verdict == Verdict::Open).map(|item| item.seg);
+        let follows = self.follows.iter().filter(move |follow| follow.file == file && follow.verdict == Verdict::Open).filter_map(|follow| follow.seg);
+        blocks.chain(follows)
+    }
+
+    /// Ce qui est encore à juger de plus proche, dans un sens ou l'autre, en
+    /// faisant le tour.
     fn next_open(&self, delta: isize) -> Option<usize> {
-        let count = self.items.len() as isize;
-        (1..=count).map(|step| (self.at as isize + step * delta.signum()).rem_euclid(count) as usize).find(|at| self.items[*at].verdict == Verdict::Open)
+        let count = self.order.len() as isize;
+        (1..=count).map(|step| (self.at as isize + step * delta.signum()).rem_euclid(count) as usize).find(|at| self.verdict(self.order[*at]) == Verdict::Open)
+    }
+
+    /// Tout ce qui attend encore prend ce sort.
+    fn settle_all(&mut self, verdict: Verdict) {
+        for slot in self.order.clone() {
+            if self.verdict(slot) == Verdict::Open {
+                self.set(slot, verdict);
+            }
+        }
     }
 }
 
@@ -799,6 +919,10 @@ impl App {
             match (action, confirm) {
                 (Action::Answer(true), Confirm::Quit) => self.should_quit = true,
                 (Action::Answer(true), Confirm::Reload) => self.reload(),
+                (Action::Answer(true), Confirm::Stage) => {
+                    self.with_sheet(|sheet| sheet.owed.clear());
+                    self.stage();
+                }
                 _ => {}
             }
             return;
@@ -976,18 +1100,14 @@ impl App {
     pub(crate) fn open_beside(&mut self, path: &str) -> bool {
         self.leave_insert();
         self.pick = None;
-        if let Some(at) = self.files.iter().position(|file| file.entry.path == path) {
-            self.current = at;
-            self.read_current();
-            return true;
-        }
-        let mut file = File::opened_beside(path);
-        match git::beside(&self.repo.root, path) {
-            Ok(versions) => {
-                file.state = FileState::Open(Box::new(Sheet::new(&versions, path, self.syntax, true)));
-                self.files.push(file);
-                self.current = self.files.len() - 1;
-                self.flash.set(format!("Opened {path} beside the conflicts"));
+        let known = self.files.len();
+        match self.beside_file(path) {
+            Ok(at) => {
+                self.current = at;
+                self.read_current();
+                if at >= known {
+                    self.flash.set(format!("Opened {path} beside the conflicts"));
+                }
                 true
             }
             Err(why) => {
@@ -995,6 +1115,19 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Le rang d'un fichier parmi ceux de l'outil, ouvert à côté s'il n'y est
+    /// pas encore. On ne s'y rend pas : c'est à qui le demande d'en décider.
+    fn beside_file(&mut self, path: &str) -> Result<usize, String> {
+        if let Some(at) = self.files.iter().position(|file| file.entry.path == path) {
+            return Ok(at);
+        }
+        let versions = git::beside(&self.repo.root, path)?;
+        let mut file = File::opened_beside(path);
+        file.state = FileState::Open(Box::new(Sheet::new(&versions, path, self.syntax, true)));
+        self.files.push(file);
+        Ok(self.files.len() - 1)
     }
 
     /// Le fichier qu'on regarde est ouvert à côté des conflits.
@@ -1499,6 +1632,12 @@ impl App {
             1 => return self.flash.set("1 conflict left: take a side, or Space keeps the result as it is"),
             n => return self.flash.set(format!("{n} conflicts left: take a side, or Space keeps the result as it is")),
         }
+        // Une modification demandée ailleurs a été refusée : on le rappelle une
+        // fois, le temps de vérifier qu'elle est faite autrement.
+        if !sheet.owed.is_empty() {
+            self.confirm = Some(Confirm::Stage);
+            return;
+        }
         // Un fichier ouvert à côté et laissé tel quel n'est pas réécrit : il
         // est déjà, sur le disque, ce qu'on en montre.
         let write = if beside { sheet.dirty } else { sheet.dirty || !sheet.saved };
@@ -1792,25 +1931,91 @@ impl App {
             return;
         }
         let got = items.len();
+        let opened_from = self.files.len();
+        // Ce que chaque proposition demande ailleurs trouve sa place dans son
+        // fichier, ouvert à côté. Ce qui ne s'y place pas n'est pas perdu : on
+        // le dit avec ce qu'il reste à vérifier.
+        let mut follows: Vec<Follow> = Vec::new();
+        for (from, item) in items.iter_mut().enumerate() {
+            for edit in std::mem::take(&mut item.proposal.elsewhere) {
+                match self.place(&edit, file, &follows) {
+                    Ok((file, line)) => follows.push(Follow { edit, from, file, line, seg: None, verdict: Verdict::Open }),
+                    Err(why) => {
+                        let wanted = if edit.why.is_empty() { String::new() } else { format!(" It was meant to: {}", edit.why) };
+                        item.proposal.notes.push(format!("A change proposed in {} could not be placed: {why}.{wanted}", edit.path));
+                    }
+                }
+            }
+        }
+        let mut order: Vec<Slot> = Vec::new();
+        for at in 0..items.len() {
+            order.push(Slot::Block(at));
+            order.extend(follows.iter().enumerate().filter(|(_, follow)| follow.from == at).map(|(at, _)| Slot::Follow(at)));
+        }
         self.current = file;
         self.pick = None;
         let sheet = self.files[file].sheet_mut().expect("le fichier est ouvert");
         let before = (sheet.doc.snapshot(), sheet.row, sheet.col);
-        // Un seul pas à défaire pour tout l'examen.
+        // Un seul pas à défaire pour tout l'examen, dans chaque fichier.
         sheet.record();
-        self.review = Some(Review { items, at: 0, file, before, explain: false });
+        let mut beside: Vec<Before> = Vec::new();
+        for follow in &follows {
+            if beside.iter().any(|before| before.file == follow.file) {
+                continue;
+            }
+            let Some(sheet) = self.files[follow.file].sheet_mut() else { continue };
+            beside.push(Before { file: follow.file, segs: sheet.doc.snapshot(), row: sheet.row, col: sheet.col, dirty: sheet.dirty, staged: sheet.staged });
+            sheet.record();
+        }
+        self.review = Some(Review { items, follows, order, at: 0, file, before, beside, opened_from, explain: false });
         self.show();
         if got < segs.len() {
             self.flash.set(format!("{got} of {} conflicts got a proposal", segs.len()));
         }
     }
 
-    /// Pose dans le résultat ce que l'examen en est : on repart du résultat
-    /// d'avant, et chaque proposition qui n'est pas refusée y remet ses lignes.
+    /// Où se fait une modification demandée ailleurs : son fichier, ouvert à
+    /// côté des conflits, et le rang de sa première ligne dans son résultat.
+    /// L'erreur dit pourquoi elle ne s'y place pas.
+    fn place(&mut self, edit: &Elsewhere, conflicted: usize, placed: &[Follow]) -> Result<(usize, usize), String> {
+        let file = self.beside_file(&edit.path)?;
+        if file == conflicted || !self.files[file].beside {
+            return Err("that file is in conflict itself, and is resolved in its own blocks".to_string());
+        }
+        // Ouvert avant, puis relu : il se lit maintenant.
+        if matches!(self.files[file].state, FileState::Unread) {
+            let (current, flash) = (self.current, self.flash.text().map(str::to_string));
+            self.current = file;
+            self.read_current();
+            self.current = current;
+            if let Some(flash) = flash {
+                self.flash.set(flash);
+            }
+        }
+        let sheet = match &self.files[file].state {
+            FileState::Open(sheet) => sheet,
+            FileState::Refused(why) => return Err(why.clone()),
+            FileState::Unread => return Err("the file could not be read".to_string()),
+        };
+        let lines: Vec<&str> = sheet.doc.lines().collect();
+        let line = match edit.find(&lines) {
+            Ok(line) => line,
+            Err(0) => return Err("the lines it replaces are not in the file as it is open here".to_string()),
+            Err(times) => return Err(format!("the lines it replaces are there {times} times")),
+        };
+        let crosses = |other: &Follow| other.file == file && other.line < line + edit.old.len() && line < other.line + other.edit.old.len();
+        if placed.iter().any(crosses) {
+            return Err("it crosses another change of the same proposal".to_string());
+        }
+        Ok((file, line))
+    }
+
+    /// Pose dans les résultats ce que l'examen en est : on repart de ceux
+    /// d'avant, et tout ce qui n'est pas refusé y remet ses lignes. Puis on se
+    /// rend à ce qu'on regarde, dans son fichier.
     fn show(&mut self) {
-        let mode = self.mode;
-        let Some(review) = &self.review else { return };
-        let file = review.file;
+        let (mode, page) = (self.mode, self.page);
+        let Some(review) = &mut self.review else { return };
         let before = review.before.0.clone();
         // Par la fin : un bloc réglé ne décale jamais ceux qui le précèdent.
         let mut placed: Vec<(usize, Vec<String>)> = review
@@ -1820,21 +2025,67 @@ impl App {
             .map(|item| (item.seg, item.proposal.lines(item.idea).to_vec()))
             .collect();
         placed.sort_by_key(|(seg, _)| std::cmp::Reverse(*seg));
-        let here = review.item().seg;
-        let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) else { return };
+        let Some(sheet) = self.files.get_mut(review.file).and_then(File::sheet_mut) else { return };
         sheet.doc.restore(before);
         for (seg, lines) in placed {
             sheet.doc.resolve(seg, lines);
         }
-        (sheet.row, sheet.col) = (sheet.doc.seg_row(here), 0);
         sheet.changed(0);
         sheet.settle(mode);
+        // Ailleurs : du haut vers le bas, chaque modification décalant celles
+        // qui la suivent de ce qu'elle ajoute ou retire.
+        for before in &review.beside {
+            let Some(sheet) = self.files.get_mut(before.file).and_then(File::sheet_mut) else { continue };
+            sheet.doc.restore(before.segs.clone());
+            let mut here: Vec<usize> = (0..review.follows.len()).filter(|at| review.follows[*at].file == before.file).collect();
+            here.sort_by_key(|at| review.follows[*at].line);
+            let (mut shift, mut any) = (0isize, false);
+            for at in here {
+                let follow = &mut review.follows[at];
+                follow.seg = None;
+                if follow.verdict == Verdict::Refused {
+                    continue;
+                }
+                let line = (follow.line as isize + shift) as usize;
+                follow.seg = sheet.doc.replace(line, follow.edit.old.len(), follow.edit.new.clone());
+                shift += follow.edit.new.len() as isize - follow.edit.old.len() as isize;
+                any = true;
+            }
+            match any {
+                true => sheet.changed(0),
+                // Rien n'y reste : le fichier est tel qu'avant l'examen.
+                false => {
+                    sheet.changed(0);
+                    (sheet.dirty, sheet.staged) = (before.dirty, before.staged);
+                    (sheet.row, sheet.col) = (before.row, before.col);
+                }
+            }
+            sheet.settle(mode);
+            sheet.keep_column();
+        }
+        // On se rend à ce qu'on regarde.
+        let (file, seg) = match review.slot() {
+            Slot::Block(at) => (review.file, Some(review.items[at].seg)),
+            Slot::Follow(at) => (review.follows[at].file, review.follows[at].seg),
+        };
+        self.current = file;
+        let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) else { return };
+        if let Some(seg) = seg {
+            (sheet.row, sheet.col) = (sheet.doc.seg_row(seg), 0);
+        }
+        sheet.settle(mode);
         sheet.keep_column();
+        sheet.reveal(page);
     }
 
     /// `Tab` : l'idée suivante de la proposition qu'on regarde, celle de tête comprise.
     fn other_idea(&mut self, delta: isize) {
         let Some(review) = &mut self.review else { return };
+        // Les idées sont celles d'un bloc : ce qu'il demande ailleurs n'en a pas.
+        let Slot::Block(here) = review.slot() else {
+            self.flash.set("The other ideas are those of the block: n N go back to it");
+            return;
+        };
         let count = review.count() as isize;
         if count < 2 {
             self.flash.set("The model offered no other idea");
@@ -1842,7 +2093,6 @@ impl App {
         }
         let at = review.item().idea.map_or(0, |at| at as isize + 1);
         let next = (at + delta).rem_euclid(count);
-        let here = review.at;
         review.items[here].idea = (next > 0).then(|| (next - 1) as usize);
         review.explain = false;
         self.show();
@@ -1856,7 +2106,7 @@ impl App {
         self.flash.set(said);
     }
 
-    /// `n` / `N` pendant l'examen : une autre proposition encore à juger.
+    /// `n` / `N` pendant l'examen : autre chose qui est encore à juger.
     fn judge(&mut self, delta: isize) {
         let Some(review) = &mut self.review else { return };
         match review.next_open(delta) {
@@ -1878,9 +2128,7 @@ impl App {
     /// `Alt+Entrée` : toutes celles qui attendent restent.
     fn accept_all(&mut self) {
         let Some(review) = &mut self.review else { return };
-        for item in review.items.iter_mut().filter(|item| item.verdict == Verdict::Open) {
-            item.verdict = Verdict::Kept;
-        }
+        review.settle_all(Verdict::Kept);
         self.close_review();
     }
 
@@ -1901,9 +2149,7 @@ impl App {
     /// Refuse tout ce qui attend encore : une nouvelle demande repart de là.
     fn refuse_all(&mut self) {
         let Some(review) = &mut self.review else { return };
-        for item in review.items.iter_mut().filter(|item| item.verdict == Verdict::Open) {
-            item.verdict = Verdict::Refused;
-        }
+        review.settle_all(Verdict::Refused);
         self.leave_proposals();
         self.close_review();
     }
@@ -1911,19 +2157,26 @@ impl App {
     /// Avant de retirer des propositions du résultat, garde un pas : `u` les
     /// ramène si l'on change d'avis.
     fn leave_proposals(&mut self) {
-        let Some(file) = self.review.as_ref().map(|review| review.file) else { return };
+        let Some(file) = self.review.as_ref().map(Review::shown_file) else { return };
         if let Some(sheet) = self.files.get_mut(file).and_then(File::sheet_mut) {
             sheet.record();
         }
         self.show();
     }
 
-    /// Tranche la proposition qu'on regarde, puis passe à la suivante ; à la
-    /// dernière, l'examen se referme.
+    /// Tranche ce qu'on regarde, puis passe à la suite ; à la fin, l'examen se
+    /// referme.
     fn decide(&mut self, verdict: Verdict) {
         let Some(review) = &mut self.review else { return };
-        let here = review.at;
-        review.items[here].verdict = verdict;
+        let slot = review.slot();
+        review.set(slot, verdict);
+        // Refuser les lignes d'un bloc, c'est refuser ce qu'elles demandaient
+        // ailleurs : la modification n'a plus de raison d'être.
+        if let (Slot::Block(from), Verdict::Refused) = (slot, verdict) {
+            for follow in review.follows.iter_mut().filter(|follow| follow.from == from && follow.verdict == Verdict::Open) {
+                follow.verdict = Verdict::Refused;
+            }
+        }
         review.explain = false;
         let next = review.next_open(1);
         if verdict == Verdict::Refused {
@@ -1931,13 +2184,20 @@ impl App {
         }
         match next {
             Some(at) => {
-                if let Some(review) = &mut self.review {
+                // Ce qui vient : un autre bloc, ce que celui-ci demande
+                // ailleurs, ou une modification restée en attente.
+                let (elsewhere, its_own) = self.review.as_mut().map_or((false, false), |review| {
                     review.at = at;
-                }
+                    let from = review.follow().map(|follow| Slot::Block(follow.from));
+                    (from.is_some(), from == Some(slot))
+                });
                 self.show();
-                self.flash.set(match verdict {
-                    Verdict::Refused => "Proposal refused · here is the next one",
-                    _ => "Proposal kept · here is the next one",
+                self.flash.set(match (verdict, elsewhere, its_own) {
+                    (Verdict::Refused, false, _) => "Proposal refused · here is the next one",
+                    (_, false, _) => "Proposal kept · here is the next one",
+                    (Verdict::Refused, true, _) => "Refused · next, a change asked elsewhere",
+                    (_, true, true) => "Kept · here is what it asks elsewhere",
+                    (_, true, false) => "Kept · next, a change asked elsewhere",
                 });
             }
             None => self.close_review(),
@@ -1946,6 +2206,8 @@ impl App {
 
     /// L'examen est fini : dit ce qu'il en reste.
     fn close_review(&mut self) {
+        // Les résultats suivent ce qui vient d'être tranché, d'un coup ou non.
+        self.show();
         let Some(review) = self.review.take() else { return };
         let kept = review.items.iter().filter(|item| item.verdict == Verdict::Kept).count();
         let refused = review.items.len() - kept;
@@ -1956,13 +2218,39 @@ impl App {
             (_, 0, refused) => format!("{refused} proposals refused"),
             (_, kept, refused) => format!("{kept} kept, {refused} refused"),
         };
-        // Le curseur d'avant revient quand rien n'est resté.
+        // Ce qui a été gardé ailleurs attend d'être écrit ; ce qui a été refusé
+        // alors que son bloc est gardé reste dû, et le résultat s'en souvient.
+        let of_kept = |follow: &&Follow| review.items[follow.from].verdict == Verdict::Kept;
+        let mut changed: Vec<String> = review.follows.iter().filter(|follow| follow.verdict == Verdict::Kept).map(|follow| follow.edit.path.clone()).collect();
+        let mut owed: Vec<String> = review.follows.iter().filter(of_kept).filter(|follow| follow.verdict == Verdict::Refused).map(|follow| follow.edit.path.clone()).collect();
+        for paths in [&mut changed, &mut owed] {
+            paths.sort();
+            paths.dedup();
+        }
+        if !changed.is_empty() {
+            said = format!("{said} · changed too, not saved yet: {}", changed.join(", "));
+        }
+        if !owed.is_empty() {
+            said = format!("{said} · not changed: {} (f opens it)", owed.join(", "));
+        }
+        // Un fichier ouvert pour l'examen et où rien n'est resté se referme :
+        // il n'a plus rien à montrer. Par la fin, pour ne déplacer personne.
+        for at in (review.opened_from..self.files.len()).rev() {
+            let untouched = self.files[at].sheet().is_none_or(|sheet| !(sheet.dirty || sheet.saved || sheet.staged));
+            let kept_there = review.follows.iter().any(|follow| follow.file == at && follow.verdict == Verdict::Kept);
+            if self.files[at].beside && untouched && !kept_there {
+                self.files.remove(at);
+            }
+        }
+        // On revient au fichier du conflit ; le curseur d'avant, quand rien n'est resté.
         let mode = self.mode;
+        self.current = review.file;
         if let Some(sheet) = self.files.get_mut(review.file).and_then(File::sheet_mut) {
+            sheet.owed = owed;
             if kept == 0 {
                 (sheet.row, sheet.col) = (review.before.1, review.before.2);
                 sheet.settle(mode);
-            } else {
+            } else if changed.is_empty() && sheet.owed.is_empty() {
                 said = format!("{said} · {}", Self::left_to_do(sheet));
             }
         }
@@ -2056,7 +2344,7 @@ impl App {
             return;
         }
         let Some(&(row, part)) = hit.lines.get((at.y - hit.body.y) as usize) else { return };
-        let mode = self.mode;
+        let (mode, beside) = (self.mode, self.beside());
         let Some(sheet) = self.sheet_mut() else { return };
         let seg = sheet.doc.at_row(row).seg;
         let side = match at.x {
@@ -2065,7 +2353,13 @@ impl App {
             _ => None,
         };
         if let Some(side) = side {
-            if sheet.doc.segs.get(seg).is_some_and(|segment| segment.changed(side)) {
+            // À côté des conflits, la flèche remet nos lignes partout où le
+            // fichier en diffère, retouche comprise.
+            let takes = sheet.doc.segs.get(seg).is_some_and(|segment| match beside {
+                true => side == Side::Left && segment.kind != Kind::Equal,
+                false => segment.changed(side),
+            });
+            if takes {
                 self.take(seg, side);
             }
             return;

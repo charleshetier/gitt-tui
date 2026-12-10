@@ -22,6 +22,7 @@ use serde_json::Value;
 use crate::ai::brief::Conflict;
 use crate::ai::client::{Call, Cancel, Model, Said, Stop, Turn};
 use crate::ai::stream::Piece;
+use crate::kit::git::{inside, output};
 
 /// Allers-retours accordés au modèle avant qu'on renonce, pour un bloc ; et
 /// le plafond, quel que soit leur nombre.
@@ -39,6 +40,42 @@ pub struct Idea {
     pub why: String,
 }
 
+/// Une modification que la résolution demande dans un autre fichier : le code
+/// qu'un côté a changé vit maintenant là. Ce n'est qu'une proposition de plus,
+/// que le lecteur examine et garde ou refuse — rien ne s'écrit sans lui.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// Le fichier, depuis la racine du dépôt.
+    pub path: String,
+    /// Les lignes à remplacer, telles qu'elles sont dans le fichier.
+    pub old: Vec<String>,
+    /// Celles qui les remplacent ; aucune, elles s'en vont.
+    pub new: Vec<String>,
+    pub why: String,
+}
+
+impl Elsewhere {
+    /// Où sont les lignes à remplacer dans un texte : le rang de la première,
+    /// si elles y sont une fois et une seule ; sinon, combien de fois elles y
+    /// sont. Les blancs de fin de ligne ne comptent pas : un modèle les perd.
+    pub fn find<T: AsRef<str>>(&self, lines: &[T]) -> Result<usize, usize> {
+        let same = |at: usize| self.old.iter().zip(&lines[at..]).all(|(old, line)| old.trim_end() == line.as_ref().trim_end());
+        let found: Vec<usize> = match self.old.len() {
+            0 => Vec::new(),
+            len => (0..(lines.len() + 1).saturating_sub(len)).filter(|at| same(*at)).collect(),
+        };
+        match found.as_slice() {
+            [only] => Ok(*only),
+            many => Err(many.len()),
+        }
+    }
+
+    /// Ce qu'elle change, en deux nombres : lignes ajoutées, lignes retirées.
+    pub fn size(&self) -> (usize, usize) {
+        (self.new.len(), self.old.len())
+    }
+}
+
 /// Ce que le modèle propose : les lignes du bloc, et de quoi en juger.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proposal {
@@ -50,6 +87,8 @@ pub struct Proposal {
     pub confidence: String,
     /// Ce qu'il faut vérifier ailleurs : du code qui a changé de fichier, par exemple.
     pub notes: Vec<String>,
+    /// Ce qu'il faut changer ailleurs pour que ces lignes tiennent.
+    pub elsewhere: Vec<Elsewhere>,
     pub ideas: Vec<Idea>,
     /// Qui l'a faite, et ce qu'il a fallu pour l'avoir.
     pub model: String,
@@ -335,6 +374,9 @@ struct Talk<'a> {
     turns: Vec<Turn>,
     looked: Vec<String>,
     found: Vec<Option<Proposal>>,
+    /// Les blocs dont une proposition est déjà repartie pour ce qu'elle
+    /// demandait ailleurs : on ne la renvoie pas deux fois.
+    bounced: Vec<bool>,
     nudged: bool,
 }
 
@@ -344,7 +386,7 @@ impl<'a> Talk<'a> {
         if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
             brief.push_str(&format!("\nThe reader adds: {note}\n"));
         }
-        Talk { conflict, model, turns: vec![Turn::Ask(brief)], looked: Vec::new(), found: vec![None; conflict.blocks.len()], nudged: false }
+        Talk { conflict, model, turns: vec![Turn::Ask(brief)], looked: Vec::new(), found: vec![None; conflict.blocks.len()], bounced: vec![false; conflict.blocks.len()], nudged: false }
     }
 
     /// Prend une réponse du modèle : fait ce qu'il demande, range ce qu'il
@@ -410,8 +452,23 @@ impl<'a> Talk<'a> {
         match proposal(call, self.model, self.looked.clone()) {
             Err(why) => (why.clone(), format!("sent back: {why}")),
             Ok(mut made) => {
+                // Ce qu'elle demande ailleurs doit tenir. Sinon elle repart, une
+                // fois : le modèle se reprend le plus souvent. S'il n'y arrive
+                // pas, le bloc vaut mieux que rien, et ce qui n'a pas tenu se
+                // dit avec ce qu'il reste à vérifier.
+                let (holds, wrong) = elsewhere(&call.args, self.conflict);
+                if !wrong.is_empty() && !std::mem::replace(&mut self.bounced[at], true) {
+                    let why = format!("{}. Fix it and call propose again for this block; a change you cannot write goes in notes instead", wrong.join("; "));
+                    return (why.clone(), format!("sent back: {why}"));
+                }
+                made.elsewhere = holds;
+                made.notes.extend(wrong.into_iter().map(|why| format!("A change the model wanted elsewhere did not hold — {why}")));
                 made.block = at;
-                let noted = format!("block {}: {} proposed", at + 1, count(made.lines.len(), "line"));
+                let mut noted = format!("block {}: {} proposed", at + 1, count(made.lines.len(), "line"));
+                if !made.elsewhere.is_empty() {
+                    let paths: Vec<&str> = made.elsewhere.iter().map(|edit| edit.path.as_str()).collect();
+                    noted.push_str(&format!(", with {} elsewhere ({})", count(paths.len(), "change"), paths.join(", ")));
+                }
                 self.found[at] = Some(made);
                 let answer = match self.found.iter().all(Option::is_some) {
                     true => "Noted. Every block has its proposal.".to_string(),
@@ -484,10 +541,79 @@ fn proposal(call: &Call, model: &Model, looked: Vec<String>) -> Result<Proposal,
             .and_then(Value::as_array)
             .map(|notes| notes.iter().map(|note| string(Some(note))).filter(|note| !note.is_empty()).collect())
             .unwrap_or_default(),
+        // Lues à part : il faut le dépôt pour savoir si elles tiennent.
+        elsewhere: Vec::new(),
         ideas,
         model: model.label(),
         looked,
     })
+}
+
+/// Lit les modifications demandées ailleurs, et vérifie que chacune tient : un
+/// fichier du dépôt, qui n'est pas celui du conflit ni en conflit lui-même, et
+/// des lignes à remplacer qui s'y trouvent une fois et une seule. Rend celles
+/// qui tiennent, et pour les autres ce qui cloche, dans les mots que le modèle
+/// lira pour se reprendre : on ne laisse pas au lecteur une modification qu'on
+/// ne saurait pas placer.
+pub(crate) fn elsewhere(args: &Value, conflict: &Conflict) -> (Vec<Elsewhere>, Vec<String>) {
+    let (mut made, mut wrong): (Vec<Elsewhere>, Vec<String>) = (Vec::new(), Vec::new());
+    let Some(entries) = args.get("elsewhere").and_then(Value::as_array) else { return (made, wrong) };
+    for (at, entry) in entries.iter().enumerate() {
+        let path = string(entry.get("path"));
+        match checked(entry, &path, conflict) {
+            // Ce qui ne change rien, ou ce qui est dit deux fois, ne se propose pas.
+            Ok(edit) if edit.old == edit.new || made.contains(&edit) => {}
+            Ok(edit) => made.push(edit),
+            Err(why) => wrong.push(format!("elsewhere {}, {}: {why}", at + 1, if path.is_empty() { "no path" } else { &path })),
+        }
+    }
+    (made, wrong)
+}
+
+/// Une modification demandée ailleurs, si elle tient ; sinon, pourquoi.
+fn checked(entry: &Value, path: &str, conflict: &Conflict) -> Result<Elsewhere, String> {
+    if path.is_empty() {
+        return Err("give the path of the file to change".to_string());
+    }
+    if !inside(path) {
+        return Err("the path must stay inside the repository".to_string());
+    }
+    if path == conflict.path {
+        return Err("this is the conflicted file: what it needs goes in the lines of its blocks".to_string());
+    }
+    let (Some(old), Some(new)) = (plain_lines(entry.get("old")), plain_lines(entry.get("new"))) else {
+        return Err("give old and new as arrays of lines; new is empty to remove the lines".to_string());
+    };
+    if old.is_empty() {
+        return Err("old is empty: give the lines to replace, or the line the new ones go next to".to_string());
+    }
+    let edit = Elsewhere { path: path.to_string(), old, new, why: string(entry.get("why")) };
+    if edit.old == edit.new {
+        return Ok(edit);
+    }
+    if output(&conflict.root, &["ls-files", "-u", "--", path]).is_ok_and(|unmerged| !unmerged.trim().is_empty()) {
+        return Err("this file is in conflict itself: it is resolved in its own blocks".to_string());
+    }
+    let Ok(text) = std::fs::read_to_string(conflict.root.join(path)) else {
+        return Err("the file cannot be read: give its path from the root of the repository, as grep shows it".to_string());
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    match edit.find(&lines) {
+        Ok(_) => Ok(edit),
+        Err(0) => Err("the lines of old are not in the file as given: copy them from read_file, without the line numbers".to_string()),
+        Err(times) => Err(format!("the lines of old appear {times} times in the file: add a line of context around them, in old and in new")),
+    }
+}
+
+/// Des lignes telles que le modèle les rend, sans rien en jeter : celles d'un
+/// autre fichier, où une ligne de signes égal n'est pas un marqueur de conflit.
+fn plain_lines(value: Option<&Value>) -> Option<Vec<String>> {
+    match value? {
+        Value::Array(lines) => Some(lines.iter().filter_map(Value::as_str).flat_map(|line| line.split('\n')).map(|line| line.trim_end_matches('\r').to_string()).collect()),
+        Value::String(text) if text.is_empty() => Some(Vec::new()),
+        Value::String(text) => Some(text.split('\n').map(|line| line.trim_end_matches('\r').to_string()).collect()),
+        _ => None,
+    }
 }
 
 fn string(value: Option<&Value>) -> String {

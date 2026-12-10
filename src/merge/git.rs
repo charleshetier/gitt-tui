@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::kit::git::{Head, git, output};
 
-pub use crate::kit::git::{Incoming, incoming};
+pub use crate::kit::git::{Incoming, incoming, inside};
 
 /// Fichier en conflit : son chemin et, dans l'index, le contenu de la base, de
 /// notre version et de celle qui arrive. Il en manque une quand un côté a
@@ -119,12 +119,6 @@ pub fn beside(root: &Path, path: &str) -> Result<Versions, String> {
     Ok(Versions { crlf: work.contains("\r\n"), base: head.clone(), ours: head, theirs: work, edited: false })
 }
 
-/// Un chemin qui reste sous la racine du dépôt : rien d'absolu, aucun `..`.
-pub fn inside(path: &str) -> bool {
-    let path = Path::new(path);
-    !path.as_os_str().is_empty() && !path.is_absolute() && path.components().all(|part| matches!(part, std::path::Component::Normal(_)))
-}
-
 /// Les fichiers du dépôt qu'on peut ouvrir à côté des conflits : ceux que git
 /// suit, et ceux qu'il ne suit pas encore sans les ignorer. Chacun une fois,
 /// dans l'ordre des chemins.
@@ -179,9 +173,4 @@ mod tests {
         assert!(parse_unmerged("").is_empty());
     }
 
-    #[test]
-    fn paths_stay_inside_the_repository() {
-        assert!(inside("src/lib/sort.ts") && inside("a.txt"));
-        assert!(!inside("../a.txt") && !inside("src/../../a.txt") && !inside("/etc/passwd") && !inside(""));
-    }
 }

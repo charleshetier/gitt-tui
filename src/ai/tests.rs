@@ -755,3 +755,115 @@ fn a_cut_answer_says_what_to_change() {
     let writing = Said { text: "Voici".to_string(), thinking: "court".to_string(), stop: Stop::Length, ..Said::default() };
     assert_eq!(cut_short(&writing), "the answer was cut at the token limit: raise limit.output, or make the model think less");
 }
+
+/// Ce que le modèle demande de changer ailleurs se vérifie avant d'arriver au
+/// lecteur : un fichier du dépôt, des lignes qui s'y trouvent une fois et une
+/// seule. Ce qui ne tient pas lui est renvoyé avec ce qui cloche.
+#[test]
+fn a_change_asked_elsewhere_must_hold() {
+    let dir = repo("elsewhere");
+    std::fs::write(dir.join("trois.txt"), "x\nsame\ny\nsame\nz\n=======\n").unwrap();
+    let conflict = Conflict { root: dir.clone(), path: "un.txt".to_string(), ..Conflict::default() };
+    // Ce qui tient ; sinon, la première chose qui cloche.
+    let read = |entries: Value| match elsewhere(&json!({ "elsewhere": entries }), &conflict) {
+        (made, wrong) if wrong.is_empty() => Ok(made),
+        (_, wrong) => Err(wrong[0].clone()),
+    };
+    // Rien de demandé, ou un champ absent : rien à vérifier.
+    assert_eq!(elsewhere(&json!({ "lines": [] }), &conflict), (Vec::new(), Vec::new()));
+
+    // Les lignes à remplacer sont là, une fois : la modification est gardée,
+    // blancs de fin de ligne et retours chariot compris.
+    let made = read(json!([{ "path": "deux.txt", "old": ["beta vit ici maintenant  "], "new": "beta vit ici\r\net gamma aussi", "why": " le renommage " }])).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!((made[0].path.as_str(), made[0].why.as_str()), ("deux.txt", "le renommage"));
+    assert_eq!(made[0].new, ["beta vit ici", "et gamma aussi"]);
+    assert_eq!(made[0].size(), (2, 1));
+    // Une ligne de signes égal n'est pas un marqueur dans un autre fichier.
+    assert_eq!(read(json!([{ "path": "trois.txt", "old": ["z", "======="], "new": ["z"] }])).unwrap()[0].old, ["z", "======="]);
+    // Retirer des lignes : `new` est vide. Ce qui ne change rien ne se propose
+    // pas, ni ce qui est dit deux fois.
+    let same = json!({ "path": "deux.txt", "old": ["beta vit ici maintenant"], "new": [] });
+    let noop = json!({ "path": "deux.txt", "old": ["beta vit ici maintenant"], "new": ["beta vit ici maintenant"] });
+    let made = read(json!([same, noop, same])).unwrap();
+    assert_eq!((made.len(), made[0].new.is_empty()), (1, true));
+
+    // Tout ce qui ne tient pas, et pourquoi : le modèle lit ces mots et se reprend.
+    let wrong = |entry: Value| read(json!([entry])).unwrap_err();
+    assert!(wrong(json!({ "old": ["a"], "new": [] })).contains("give the path"));
+    assert!(wrong(json!({ "path": "../ailleurs.txt", "old": ["a"], "new": [] })).contains("must stay inside the repository"));
+    assert!(wrong(json!({ "path": "un.txt", "old": ["beta"], "new": [] })).contains("this is the conflicted file"));
+    assert!(wrong(json!({ "path": "deux.txt", "new": ["a"] })).contains("give old and new as arrays"));
+    assert!(wrong(json!({ "path": "deux.txt", "old": [], "new": ["a"] })).contains("old is empty"));
+    assert!(wrong(json!({ "path": "nulle-part.txt", "old": ["a"], "new": [] })).contains("cannot be read"));
+    let missing = wrong(json!({ "path": "deux.txt", "old": ["1\tbeta vit ici maintenant"], "new": [] }));
+    assert!(missing.starts_with("elsewhere 1, deux.txt: the lines of old are not in the file as given"), "{missing}");
+    assert!(wrong(json!({ "path": "trois.txt", "old": ["same"], "new": ["other"] })).contains("appear 2 times"));
+    // Une ligne de contexte la rend unique.
+    assert!(read(json!([{ "path": "trois.txt", "old": ["y", "same"], "new": ["y", "other"] }])).is_ok());
+    // Le rang de celle qui cloche est dit, quand il y en a plusieurs, et celles
+    // qui tiennent ne sont pas perdues pour autant.
+    let (made, wrong) = elsewhere(&json!({ "elsewhere": [same, { "path": "deux.txt", "old": ["absent"], "new": [] }] }), &conflict);
+    assert!(made.len() == 1 && wrong.len() == 1 && wrong[0].starts_with("elsewhere 2, deux.txt"), "{wrong:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un fichier lui-même en conflit ne se change pas par ce chemin : il a ses blocs.
+#[test]
+fn a_change_elsewhere_stays_out_of_conflicted_files() {
+    let dir = repo("elsewhere-conflict");
+    let git = |args: &[&str]| Command::new("git").current_dir(&dir).args(["-c", "user.name=Alice", "-c", "user.email=a@example.com"]).args(args).output().unwrap().status.success();
+    assert!(git(&["checkout", "-q", "-b", "feature"]));
+    std::fs::write(dir.join("deux.txt"), "beta vit là\n").unwrap();
+    std::fs::write(dir.join("un.txt"), "alpha\nBETA leur\ngamma\n").unwrap();
+    assert!(git(&["commit", "-q", "-a", "-m", "leur"]) && git(&["checkout", "-q", "main"]));
+    std::fs::write(dir.join("deux.txt"), "beta vit ailleurs\n").unwrap();
+    std::fs::write(dir.join("un.txt"), "alpha\nBETA nôtre\ngamma\n").unwrap();
+    assert!(git(&["commit", "-q", "-a", "-m", "nôtre"]) && !git(&["merge", "feature"]));
+    let conflict = Conflict { root: dir.clone(), path: "un.txt".to_string(), ..Conflict::default() };
+    let (made, wrong) = elsewhere(&json!({ "elsewhere": [{ "path": "deux.txt", "old": ["<<<<<<< HEAD"], "new": [] }] }), &conflict);
+    assert!(made.is_empty() && wrong[0].contains("this file is in conflict itself"), "{wrong:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dans l'échange : une proposition dont la modification ailleurs ne tient pas
+/// est renvoyée, bloc compris ; reprise, elle est rangée avec elle, et le
+/// journal dit où elle va.
+#[test]
+fn a_talk_that_asks_for_a_change_elsewhere() {
+    let dir = repo("talk-elsewhere");
+    let conflict = Conflict { root: dir.clone(), path: "un.txt".to_string(), blocks: vec![Block::default()], ..Conflict::default() };
+    let model = model(Wire::OpenAi);
+    let (say, heard) = std::sync::mpsc::channel();
+    let propose = |old: &str| Said {
+        calls: vec![Call {
+            id: "p".to_string(),
+            name: tools::PROPOSE.to_string(),
+            args: json!({ "lines": ["alpha"], "why": "w", "elsewhere": [{ "path": "deux.txt", "old": [old], "new": ["beta et gamma vivent ici"], "why": "leur renommage" }] }),
+        }],
+        ..Said::default()
+    };
+    let mut talk = Talk::new(&conflict, &model, None);
+    assert_eq!(talk.hear(propose("beta vit ici"), &say), Ok(false), "des lignes qui n'y sont pas : rien n'est rangé");
+    assert!(matches!(talk.turns.last(), Some(Turn::Result { text, .. }) if text.contains("the lines of old are not in the file")));
+    assert_eq!(talk.hear(propose("beta vit ici maintenant"), &say), Ok(true));
+    let logged: Vec<String> = heard.try_iter().filter_map(|step| if let Step::Log(Entry::Proposed(text)) = step { Some(text) } else { None }).collect();
+    assert!(logged[0].starts_with("sent back: elsewhere 1, deux.txt"), "{logged:?}");
+    assert_eq!(logged[1], "block 1: 1 line proposed, with 1 change elsewhere (deux.txt)");
+    let made = talk.proposals();
+    assert_eq!((made.len(), made[0].elsewhere.len(), made[0].elsewhere[0].path.as_str()), (1, 1, "deux.txt"));
+    // La consigne et l'outil en parlent : c'est là qu'il apprend à le faire.
+    assert!(brief::system().contains("elsewhere: when the code one side changed now lives in another file"));
+    let offer = tools::offers().into_iter().find(|offer| offer.name == tools::PROPOSE).unwrap();
+    assert!(offer.params["properties"]["elsewhere"]["items"]["required"] == json!(["path", "old", "new"]));
+
+    // Un modèle qui n'y arrive pas deux fois de suite garde son bloc : ce qui
+    // n'a pas tenu rejoint ce qu'il reste à vérifier, plutôt que de tout perdre.
+    let mut talk = Talk::new(&conflict, &model, None);
+    assert_eq!(talk.hear(propose("absent"), &say), Ok(false));
+    assert_eq!(talk.hear(propose("toujours absent"), &say), Ok(true));
+    let made = talk.proposals();
+    assert!(made[0].elsewhere.is_empty() && made[0].lines == ["alpha"]);
+    assert!(made[0].notes[0].starts_with("A change the model wanted elsewhere did not hold — elsewhere 1, deux.txt"), "{:?}", made[0].notes);
+    let _ = std::fs::remove_dir_all(&dir);
+}

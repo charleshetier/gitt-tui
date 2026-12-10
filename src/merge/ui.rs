@@ -15,7 +15,7 @@ use crate::kit::paint::{
 };
 use crate::kit::syntax::Tint;
 use crate::ai::{Entry, Journal};
-use crate::merge::app::{App, Asking, Confirm, FileState, HitMap, MAX_BLOCKS, Pick, Review, SCROLL_MARGIN, Sheet, Trace};
+use crate::merge::app::{App, Asking, Confirm, FileState, Follow, HitMap, MAX_BLOCKS, Pick, Review, SCROLL_MARGIN, Sheet, Trace, Verdict};
 use crate::merge::model::{Kind, Row, Segment, Side, State, Touched, word_marks};
 
 /// Fond d'un côté écarté, et du résultat d'un bloc où rien n'a été pris.
@@ -107,9 +107,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(buf, app, Rect::new(area.x, area.y, area.width, 1));
     draw_rule(buf, app, cols, Rect::new(area.x, area.y + 1, area.width, 1));
 
-    // La proposition ne se teinte que dans le fichier où elle est.
-    let proposed = match app.review.as_ref().filter(|review| review.file == app.current) {
-        Some(review) => Segs::of(review.open()),
+    // Une proposition ne se teinte que dans le fichier où elle est : celui du
+    // conflit, ou celui où elle demande une modification.
+    let proposed = match &app.review {
+        Some(review) => Segs::of(review.open_in(app.current)),
         None => Segs::default(),
     };
     let cursor = app.sheet().map(|sheet| (sheet.row, sheet.col));
@@ -373,6 +374,9 @@ fn tone(seg: &Segment, column: Column, palette: Palette, simple: bool, touched: 
     if proposed {
         return match column {
             Column::Result => Some((palette.proposed.block, palette.proposed.block)),
+            // Une modification proposée dans un fichier d'à côté : à gauche,
+            // les lignes qu'elle remplace portent la même teinte.
+            Column::Side(Side::Left) if seg.kind == Kind::Manual => Some((palette.proposed.block, palette.proposed.block)),
             Column::Side(side) => seg.changed(side).then(|| level(palette.proposed)),
         };
     }
@@ -662,6 +666,8 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                     };
                     if shown {
                         let style = match seg.state(side) {
+                            // Une retouche n'a pris aucun côté : la flèche s'offre, sans plus.
+                            _ if cols.two && seg.kind == Kind::Manual => dim,
                             State::Pending if easy => Style::new().fg(Color::Yellow),
                             State::Pending => Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD),
                             State::Applied => Style::new().fg(Color::LightGreen),
@@ -707,9 +713,11 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
     if let Some(confirm) = app.confirm {
         let unsaved = app.files.iter().filter(|file| file.sheet().is_some_and(|sheet| sheet.dirty)).count();
         let lost = if unsaved == 1 { "1 result is not saved".to_string() } else { format!("{unsaved} results are not saved") };
+        let owed = app.sheet().map(|sheet| sheet.owed.join(", ")).unwrap_or_default();
         let ask = match confirm {
             Confirm::Quit => format!("{lost}. Quit and lose them? y: quit, any other key: stay"),
             Confirm::Reload => format!("{lost}. Read again from git and lose them? y: reload, any other key: stay"),
+            Confirm::Stage => format!("The change this result needed in {owed} was refused. Stage it all the same? y: stage, any other key: stay"),
         };
         put(buf, area.x + 1, area.y, end, &ask, base.fg(Color::Yellow).add_modifier(Modifier::BOLD));
         return;
@@ -742,34 +750,54 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
     }
     // Une proposition attend son sort : rien n'est décidé tant qu'on n'a pas répondu.
     if let Some(review) = &app.review {
-        let several = review.items.len() > 1;
-        let mut text = match review.count() {
-            1 => "proposal".to_string(),
-            count => format!("proposal {}/{count}", review.rank()),
+        let several = review.several();
+        let (rank, of) = review.position();
+        let mut text = match review.follow() {
+            // Une modification faite ailleurs : son fichier, et sa taille.
+            Some(follow) => {
+                let (added, removed) = follow.edit.size();
+                format!("elsewhere {rank}/{of} · {} +{added} −{removed} · Enter keeps · Esc refuses · e why", follow.edit.path)
+            }
+            None => {
+                let mut text = match review.count() {
+                    1 => "proposal".to_string(),
+                    count => format!("proposal {}/{count}", review.rank()),
+                };
+                // À plusieurs, la ligne dit d'abord lequel on regarde, et se fait
+                // brève : il y a plus de touches à rappeler dans la même largeur.
+                let confidence = &review.item().proposal.confidence;
+                match (confidence.is_empty(), several) {
+                    (true, _) => {}
+                    (false, false) => text.push_str(&format!(" ({confidence} confidence)")),
+                    (false, true) => text.push_str(&format!(" ({confidence})")),
+                }
+                // Ce qu'elle demande ailleurs et ce qu'elle laisse à vérifier se
+                // disent avant qu'on la garde, pas après.
+                match review.follows_of_item().count() {
+                    0 => {}
+                    asks => text.push_str(&format!(" · +{asks} elsewhere")),
+                }
+                let why = if review.item().proposal.notes.is_empty() { "e why" } else { "e why, and what to check" };
+                let ideas = review.count() > 1;
+                match several {
+                    false => {
+                        text.push_str(&format!(" · Enter keeps it · Esc refuses · {why}"));
+                        if ideas {
+                            text.push_str(" · Tab another idea");
+                        }
+                    }
+                    true => {
+                        text = format!("block {rank}/{of} · {text} · Enter keeps · Esc refuses · {why}");
+                        if ideas {
+                            text.push_str(" · Tab idea");
+                        }
+                    }
+                }
+                text
+            }
         };
-        // À plusieurs, la ligne dit d'abord lequel on regarde, et se fait
-        // brève : il y a plus de touches à rappeler dans la même largeur.
-        let confidence = &review.item().proposal.confidence;
-        match (confidence.is_empty(), several) {
-            (true, _) => {}
-            (false, false) => text.push_str(&format!(" ({confidence} confidence)")),
-            (false, true) => text.push_str(&format!(" ({confidence})")),
-        }
-        let ideas = review.count() > 1;
-        match several {
-            false => {
-                text.push_str(" · Enter keeps it · Esc refuses · e why");
-                if ideas {
-                    text.push_str(" · Tab another idea");
-                }
-            }
-            true => {
-                text = format!("block {}/{} · {text} · Enter keeps · Esc refuses · e why", review.at + 1, review.items.len());
-                if ideas {
-                    text.push_str(" · Tab idea");
-                }
-                text.push_str(" · n N others · Alt+Enter keeps all");
-            }
+        if several {
+            text.push_str(" · n N others · Alt+Enter keeps all");
         }
         put(buf, area.x + 1, area.y, end, &text, base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD));
         return;
@@ -855,6 +883,21 @@ fn draw_why(buf: &mut Buffer, area: Rect, review: &Review) {
             for (at, line) in fold(note, room - 2).into_iter().enumerate() {
                 lines.push((false, format!("{} {line}", if at == 0 { "·" } else { " " })));
             }
+        }
+    }
+    // Ce qu'elle demande ailleurs, et ce qu'on en a déjà décidé.
+    let asks: Vec<&Follow> = review.follows_of_item().collect();
+    if !asks.is_empty() {
+        title(&mut lines, "Elsewhere");
+        for follow in asks {
+            let (added, removed) = follow.edit.size();
+            let fate = match follow.verdict {
+                Verdict::Open => "to judge",
+                Verdict::Kept => "kept",
+                Verdict::Refused => "refused",
+            };
+            lines.push((false, format!("· {} +{added} −{removed} · {fate}", follow.edit.path)));
+            lines.extend(fold(&follow.edit.why, room - 2).into_iter().filter(|line| !line.is_empty()).map(|line| (false, format!("  {line}"))));
         }
     }
     if !proposal.ideas.is_empty() {
@@ -1020,10 +1063,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("v  V", "Select: y copies, d cuts; > < Space m act on its blocks"),
     ("", ""),
     ("", "Model"),
-    ("Alt+M", "Ask the model: this conflict, or those selected; Shift: all"),
-    ("Alt+N", "The same, after a note for the model"),
+    ("Alt+M N", "Ask the model, N after a note: here or selected; Shift: all"),
     ("Alt+R", "Its reasoning, live or after: tools, tokens, why it stopped"),
-    ("Enter Esc", "Keep / refuse a proposal · e why · Tab idea · n N the others"),
+    ("Enter Esc", "Keep / refuse a proposal, and each change it asks elsewhere"),
+    ("e Tab n N", "Why, and what to check · another idea · the others to judge"),
     ("", ""),
     ("", "Other"),
     ("z  ? q", "Wrap or cut the long lines · this panel · quit"),

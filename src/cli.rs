@@ -91,7 +91,9 @@ Usage: gitmerge [OPTIONS] [PATH]
   --no-syntax  code without syntax highlighting (it needs a 24-bit terminal)
   -h, --help   show this help
 
-Alt+M asks a model to resolve a conflict, once providers.json names one
+Alt+M asks a model to resolve a conflict, once providers.json names one. Its
+proposal is reviewed before it counts, in the block and in each other file it
+asks to change: Enter keeps, Esc refuses, e tells why.
 Configuration: see gitlog --help
 
 Three columns: ours on the left, theirs on the right, the result in the middle.

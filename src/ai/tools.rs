@@ -95,6 +95,24 @@ pub fn offers() -> Vec<Offer> {
                         "items": { "type": "string" },
                         "description": "what the reader should check elsewhere, such as code that moved to another file",
                     },
+                    "elsewhere": {
+                        "type": "array",
+                        "description": "changes this resolution needs in OTHER files, when the code a side changed now lives there. The reader reviews each one as a diff, and accepts or refuses it",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": string("the file to change, from the root of the repository; never the conflicted file itself"),
+                                "old": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "the lines to replace, copied exactly from read_file without the line numbers; enough of them to be found only once",
+                                },
+                                "new": { "type": "array", "items": { "type": "string" }, "description": "the lines that replace them; empty to remove them" },
+                                "why": string("what this change carries over, in a sentence"),
+                            },
+                            "required": ["path", "old", "new"],
+                        },
+                    },
                     "alternatives": {
                         "type": "array",
                         "description": "other defensible resolutions, in order of preference",

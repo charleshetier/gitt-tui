@@ -180,6 +180,12 @@ pub fn incoming(root: &Path) -> Incoming {
     Incoming { operation: "", name: "theirs".to_string(), head: "" }
 }
 
+/// Un chemin qui reste sous la racine du dépôt : rien d'absolu, aucun `..`.
+pub fn inside(path: &str) -> bool {
+    let path = Path::new(path);
+    !path.as_os_str().is_empty() && !path.is_absolute() && path.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
 /// Vrai quand git garde `AUTO_MERGE` pour l'opération en cours : l'arbre de ce
 /// qu'il a fusionné de lui-même, marques de conflit comprises. Ce qui en diffère
 /// dans le dossier de travail, c'est ce qu'on a résolu soi-même. La stratégie
@@ -192,6 +198,12 @@ pub fn auto_merge(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_stay_inside_the_repository() {
+        assert!(inside("src/lib/sort.ts") && inside("a.txt"));
+        assert!(!inside("../a.txt") && !inside("src/../../a.txt") && !inside("/etc/passwd") && !inside(""));
+    }
 
     #[test]
     fn repo_name_from_remote_url() {

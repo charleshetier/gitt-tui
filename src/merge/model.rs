@@ -493,6 +493,51 @@ impl Doc {
         true
     }
 
+    /// Remplace `count` lignes du résultat, à partir de la ligne `from`, par
+    /// d'autres : une modification venue d'ailleurs que du clavier. Ces lignes
+    /// deviennent un bloc retouché, avec en face ce qu'elles remplacent ; un
+    /// bloc déjà là garde sa nature, et ce qu'il avait hors de ces lignes.
+    /// Renvoie le bloc ; rien si ces lignes ne sont pas dans le résultat.
+    pub fn replace(&mut self, from: usize, count: usize, lines: Vec<String>) -> Option<usize> {
+        if count == 0 || from + count > self.lines().count() {
+            return None;
+        }
+        let (mut first, mut last) = (self.pos_of_line(from), self.pos_of_line(from + count - 1));
+        // La fin d'abord : la couper ne déplace rien de ce qui la précède.
+        self.split_equal(last.seg, last.line + 1);
+        if self.split_equal(first.seg, first.line) {
+            if last.seg == first.seg {
+                last.line -= first.line;
+            }
+            (first, last) = (Pos { seg: first.seg + 1, line: 0 }, Pos { seg: last.seg + 1, line: last.line });
+        }
+        // Ce que le premier et le dernier bloc gardent hors des lignes remplacées.
+        let mut kept: Vec<String> = self.segs[first.seg].lines[..first.line].to_vec();
+        let after = self.segs[last.seg].lines[last.line + 1..].to_vec();
+        kept.extend(lines);
+        kept.extend(after);
+        // Un passage commun, ou plusieurs segments : un seul bloc retouché.
+        if first.seg != last.seg || self.segs[first.seg].kind == Kind::Equal {
+            self.merge(first.seg, last.seg);
+        }
+        self.seg_mut(first.seg).lines = kept;
+        self.prune();
+        Some(first.seg)
+    }
+
+    /// Coupe un passage commun en deux avant sa ligne `at` ; faux s'il n'y a
+    /// rien à couper là, ou si ce n'est pas un passage commun.
+    fn split_equal(&mut self, seg: usize, at: usize) -> bool {
+        let whole = &self.segs[seg];
+        if whole.kind != Kind::Equal || at == 0 || at >= whole.lines.len() {
+            return false;
+        }
+        let (head, tail) = (equal(&whole.lines[..at], whole.left.start, whole.right.start), equal(&whole.lines[at..], whole.left.start + at, whole.right.start + at));
+        self.segs[seg] = Rc::new(head);
+        self.segs.insert(seg + 1, Rc::new(tail));
+        true
+    }
+
     /// Lignes d'une colonne d'un bloc : les nôtres, celles qui arrivent, ou le résultat.
     pub fn column(&self, seg: usize, side: Option<Side>) -> &[String] {
         let Some(segment) = self.segs.get(seg) else { return &[] };
@@ -1308,6 +1353,22 @@ mod tests {
         assert_eq!(word_marks("été chaud", "été froid"), vec![4..9]);
     }
 
+    /// Les segments se suivent sans trou, de chaque côté, et un passage commun
+    /// porte les mêmes lignes partout.
+    fn sound(doc: &Doc) {
+        let (mut left, mut right) = (0, 0);
+        for seg in &doc.segs {
+            assert_eq!((seg.left.start, seg.right.start), (left, right), "{:?}", doc.segs);
+            assert!(seg.rows() > 0, "{:?}", doc.segs);
+            if seg.kind == Kind::Equal {
+                assert_eq!(seg.lines, doc.ours[seg.left.clone()]);
+                assert_eq!(seg.lines, doc.theirs[seg.right.clone()]);
+            }
+            (left, right) = (seg.left.end, seg.right.end);
+        }
+        assert_eq!((left, right), (doc.ours.len(), doc.theirs.len()));
+    }
+
     #[test]
     fn a_file_beside_the_conflicts() {
         // Le fichier de travail diffère de HEAD : c'est déjà pris, rien n'attend.
@@ -1322,6 +1383,57 @@ mod tests {
         assert_eq!((kinds(&new), new.text().as_str()), (vec![Kind::Right], "x\ny\n"));
         // Identique à HEAD : un seul passage commun.
         assert_eq!(kinds(&Doc::beside("a\nb\n", "a\nb\n")), [Kind::Equal]);
+    }
+
+    #[test]
+    fn replacing_lines_of_the_result() {
+        let text = "a\nb\nc\nd\ne\nf\n";
+        let lines = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        // Au milieu d'un passage commun : un bloc retouché, entre deux passages.
+        let mut doc = Doc::beside(text, text);
+        assert_eq!(doc.replace(2, 2, lines(&["C", "C2", "D"])), Some(1));
+        assert_eq!(kinds(&doc), [Kind::Equal, Kind::Manual, Kind::Equal]);
+        assert_eq!(doc.text(), "a\nb\nC\nC2\nD\ne\nf\n");
+        // Ce qu'elles remplacent reste en face : `>` le remet.
+        assert_eq!(doc.column(1, Some(Side::Left)), lines(&["c", "d"]));
+        sound(&doc);
+        assert!(doc.take(1, Side::Left));
+        assert_eq!(doc.text(), text);
+
+        // Au début, à la fin, le fichier entier.
+        let mut doc = Doc::beside(text, text);
+        assert_eq!(doc.replace(0, 1, lines(&["A"])), Some(0));
+        assert_eq!(doc.replace(5, 1, lines(&["F", "g"])), Some(2));
+        assert_eq!((kinds(&doc), doc.text().as_str()), (vec![Kind::Manual, Kind::Equal, Kind::Manual], "A\nb\nc\nd\ne\nF\ng\n"));
+        sound(&doc);
+        let mut doc = Doc::beside(text, text);
+        assert_eq!(doc.replace(0, 6, lines(&["only"])), Some(0));
+        assert_eq!((kinds(&doc), doc.text().as_str()), (vec![Kind::Manual], "only\n"));
+        sound(&doc);
+
+        // Des lignes qui s'en vont : le bloc n'a plus que ce qu'il y avait en face.
+        let mut doc = Doc::beside(text, text);
+        assert_eq!(doc.replace(1, 2, Vec::new()), Some(1));
+        assert_eq!((doc.text().as_str(), doc.segs[1].rows()), ("a\nd\ne\nf\n", 2));
+        sound(&doc);
+
+        // À cheval sur un bloc déjà là : ils n'en font plus qu'un, qui garde ce
+        // qu'il avait hors des lignes remplacées.
+        let mut doc = Doc::beside(text, "a\nB\nB2\nc\nd\ne\nf\n");
+        assert_eq!(kinds(&doc), [Kind::Equal, Kind::Right, Kind::Equal]);
+        assert_eq!(doc.replace(2, 2, lines(&["X"])), Some(1));
+        assert_eq!((kinds(&doc), doc.text().as_str()), (vec![Kind::Equal, Kind::Manual, Kind::Equal], "a\nB\nX\nd\ne\nf\n"));
+        sound(&doc);
+        // Dans un bloc seul : il garde sa nature.
+        let mut doc = Doc::beside(text, "a\nB\nB2\nc\nd\ne\nf\n");
+        assert_eq!(doc.replace(1, 1, lines(&["B1"])), Some(1));
+        assert_eq!((kinds(&doc), doc.text().as_str()), (vec![Kind::Equal, Kind::Right, Kind::Equal], "a\nB1\nB2\nc\nd\ne\nf\n"));
+        sound(&doc);
+
+        // Hors du résultat : rien ne change.
+        let mut doc = Doc::beside(text, text);
+        assert_eq!((doc.replace(5, 2, lines(&["x"])), doc.replace(0, 0, lines(&["x"]))), (None, None));
+        assert_eq!(doc.text(), text);
     }
 
     #[test]

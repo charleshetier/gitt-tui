@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 use ratatui::style::Color;
 
-use crate::ai::{Idea, Proposal};
+use crate::ai::{Elsewhere, Idea, Proposal};
 use crate::kit::edit::Mode;
 use crate::kit::git::Repo;
 use crate::kit::term::Screen;
@@ -659,6 +659,7 @@ fn a_proposal_is_reviewed_before_it_counts() {
         why: "Both sides renamed the same line, for the same reason.".to_string(),
         confidence: "high".to_string(),
         notes: vec!["the helper moved to src/util.rs:88".to_string()],
+        elsewhere: Vec::new(),
         ideas: vec![Idea {
             label: "keep ours only".to_string(),
             lines: vec!["TWO ours".to_string()],
@@ -1362,6 +1363,7 @@ const ROUTE_BASE: &str = "function route(q, idx) {\n  if (idx === \"data\") {\n 
 const ROUTE_OURS: &str = "function route(q, idx) {\n  sort = getDefaultSort(idx);\n}\n";
 const ROUTE_THEIRS: &str = "function route(q, idx) {\n  if (idx === \"data\" || !idx) {\n    sort = [\"rank\", \"name\"];\n  }\n}\n";
 const SORT_OURS: &str = "export function getDefaultSort(idx) {\n  if (idx === \"data\") {\n    return [\"name\"];\n  }\n}\n";
+const SORT_PORTED: &str = "export function getDefaultSort(idx) {\n  if (idx === \"data\" || !idx) {\n    return [\"rank\", \"name\"];\n  }\n}\n";
 
 /// Du code qui a changé de fichier : `main` a sorti le tri de `route.ts` dans
 /// `sort.ts`, que `feature` a changé sur place. Le conflit est dans `route.ts` ;
@@ -1525,6 +1527,329 @@ fn any_keys_keep_a_file_beside_sound() {
         }
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Esc);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Ce que le modèle propose pour le conflit de `route.ts` : garder l'appel, et
+/// reporter le tri de `feature` dans `sort.ts`, où le code est parti.
+fn moved_proposal() -> Proposal {
+    let lines = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+    Proposal {
+        lines: lines(&["  sort = getDefaultSort(idx);"]),
+        why: "Ours moved the sort to lib/sort.ts; theirs changed it in place.".to_string(),
+        elsewhere: vec![Elsewhere {
+            path: "lib/sort.ts".to_string(),
+            old: lines(&["  if (idx === \"data\") {", "    return [\"name\"];"]),
+            new: lines(&["  if (idx === \"data\" || !idx) {", "    return [\"rank\", \"name\"];"]),
+            why: "theirs sorts by rank, and when no index is given".to_string(),
+        }],
+        ..Proposal::default()
+    }
+}
+
+/// Le texte d'un fichier ouvert dans l'outil, où qu'on soit.
+fn text_of(app: &App, path: &str) -> String {
+    app.files.iter().find(|file| file.entry.path == path).and_then(|file| file.sheet()).expect("le fichier est ouvert").doc.text()
+}
+
+/// Une proposition qui demande une modification dans un autre fichier : elle
+/// se juge en deux temps, le bloc puis la modification, chacune dans son
+/// fichier ; rien ne s'écrit avant qu'on le demande, et `S` y mène.
+#[test]
+fn a_proposal_carries_its_change_elsewhere() {
+    let (dir, mut app) = moved_code("elsewhere");
+    let route = app.current;
+    let seg = app.sheet().unwrap().pos().seg;
+    app.open_review(route, &[seg], vec![moved_proposal()]);
+
+    // Le bloc d'abord, dans son fichier ; la ligne d'état dit ce qui le suit.
+    assert_eq!(app.current, route);
+    let shown = screen(&mut app, 140, 16);
+    assert!(shown.contains("block 1/1 · proposal · +1 elsewhere"), "{shown}");
+    assert!(shown.contains("n N others") && shown.contains("Alt+Enter keeps all"), "{shown}");
+    // Le fichier d'à côté est ouvert, la modification y est déjà — en mémoire seulement.
+    assert_eq!(text_of(&app, "lib/sort.ts"), SORT_PORTED);
+    assert_eq!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap(), SORT_OURS);
+    // `e` la nomme, avec sa taille et sa raison.
+    press(&mut app, "e");
+    let panel = screen(&mut app, 140, 20);
+    assert!(panel.contains("Elsewhere") && panel.contains("lib/sort.ts +2 −2 · to judge") && panel.contains("theirs sorts by rank"), "{panel}");
+    press(&mut app, "e");
+
+    // `Entrée` garde le bloc, et mène à ce qu'il demande ailleurs : sur deux
+    // colonnes, les lignes proposées en violet face à celles qu'elles remplacent.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.review.is_some() && app.beside() && app.file().unwrap().entry.path == "lib/sort.ts");
+    let shown = screen(&mut app, 140, 16);
+    assert!(shown.contains("elsewhere 1/1 · lib/sort.ts +2 −2 · Enter keeps · Esc refuses"), "{shown}");
+    assert!(shown.contains("Kept · here is what it asks elsewhere"), "{shown}");
+    assert!(shown.contains("return [\"name\"];") && shown.contains("return [\"rank\", \"name\"];"), "l'avant et l'après : {shown}");
+    assert_eq!(colour_of(&mut app, "return [\"rank\""), Some(Color::Indexed(54)));
+    assert_eq!(app.sheet().unwrap().line(), Some("  if (idx === \"data\" || !idx) {"), "le curseur est sur la modification");
+    // Pendant l'examen, rien d'autre n'écrit, ici non plus.
+    press(&mut app, "x");
+    assert_eq!(text_of(&app, "lib/sort.ts"), SORT_PORTED);
+    // `e` montre les raisons de la proposition qui la demande.
+    press(&mut app, "e");
+    assert!(screen(&mut app, 140, 20).contains("Ours moved the sort to lib/sort.ts"));
+    press(&mut app, "e");
+
+    // `Entrée` la garde : l'examen se referme, on revient au conflit.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.review.is_none() && app.current == route);
+    assert_eq!(app.flash(), Some("Proposal kept · changed too, not saved yet: lib/sort.ts"));
+    assert_eq!(text_of(&app, "lib/sort.ts"), SORT_PORTED);
+    assert_eq!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap(), SORT_OURS, "toujours rien sur le disque");
+    assert_eq!(app.sheet().unwrap().unresolved(), 0);
+
+    // `S` sur le conflit mène au fichier modifié ; `S` l'écrit et le remet à git.
+    press(&mut app, "S");
+    assert!(app.beside() && app.flash().unwrap().starts_with("Staged lib/route.ts"), "{:?}", app.flash());
+    assert_ne!(colour_of(&mut app, "return [\"rank\""), Some(Color::Indexed(54)), "gardée, c'est une retouche comme une autre");
+    press(&mut app, "S");
+    assert_eq!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap(), SORT_PORTED);
+    assert_eq!(std::fs::read_to_string(dir.join("lib/route.ts")).unwrap(), ROUTE_OURS);
+    // Ce que la fusion a résolu, tel que `gitchange` le montrera : les deux fichiers.
+    let resolved = git_out(&dir, &["diff", "--name-only", "AUTO_MERGE", "--", "lib"]);
+    assert_eq!(resolved, "lib/route.ts\nlib/sort.ts\n");
+    // `u` défait la modification dans son fichier, d'un seul pas.
+    while !app.beside() {
+        app.apply(Action::File(1));
+    }
+    press(&mut app, "u");
+    assert_eq!(text(&app), SORT_OURS);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Garder le bloc et refuser ce qu'il demandait ailleurs laisse une dette : le
+/// fichier d'à côté redevient ce qu'il était, et `S` rappelle une fois que le
+/// résultat ne tient peut-être pas sans elle.
+#[test]
+fn a_refused_change_elsewhere_is_remembered() {
+    let (dir, mut app) = moved_code("elsewhere-refused");
+    let route = app.current;
+    let seg = app.sheet().unwrap().pos().seg;
+    app.open_review(route, &[seg], vec![moved_proposal()]);
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.review.is_none() && app.current == route);
+    assert_eq!(app.flash(), Some("Proposal kept · not changed: lib/sort.ts (f opens it)"));
+    // Refusée, elle ne laisse rien : le fichier ouvert pour elle s'est refermé.
+    assert!(app.files.iter().all(|file| !file.beside), "plus rien à y montrer");
+    assert!(app.open_beside("lib/sort.ts") && text(&app) == SORT_OURS && !app.sheet().unwrap().dirty);
+    app.current = route;
+
+    // `S` demande d'abord ; toute autre touche que `y` y renonce.
+    press(&mut app, "S");
+    let shown = screen(&mut app, 140, 16);
+    assert!(shown.contains("The change this result needed in lib/sort.ts was refused. Stage it all the same?"), "{shown}");
+    press(&mut app, "n");
+    assert!(git_out(&dir, &["ls-files", "-u"]).contains("lib/route.ts"), "rien n'est remis à git");
+    press(&mut app, "Sy");
+    assert!(!git_out(&dir, &["ls-files", "-u"]).contains("lib/route.ts"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Refuser le bloc, c'est refuser ce qu'il demandait ailleurs : tout redevient
+/// ce que c'était, dans les deux fichiers.
+#[test]
+fn refusing_a_proposal_refuses_what_it_asked_elsewhere() {
+    let (dir, mut app) = moved_code("elsewhere-cascade");
+    let route = app.current;
+    let before = text(&app);
+    let seg = app.sheet().unwrap().pos().seg;
+    app.open_review(route, &[seg], vec![moved_proposal()]);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.review.is_none() && app.current == route);
+    assert_eq!(app.flash(), Some("Proposal refused"));
+    assert_eq!(text(&app), before);
+    assert!(app.files.iter().all(|file| !file.beside), "le fichier ouvert pour l'examen s'est refermé");
+    assert!(app.sheet().unwrap().owed.is_empty(), "rien n'est dû pour un bloc qu'on n'a pas gardé");
+    // Un fichier qu'on avait ouvert soi-même, lui, reste ouvert, et tel qu'il était.
+    assert!(app.open_beside("lib/sort.ts"));
+    app.current = route;
+    app.open_review(route, &[seg], vec![moved_proposal()]);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(text_of(&app, "lib/sort.ts"), SORT_OURS);
+    assert!(app.files.iter().find(|file| file.beside).unwrap().settled());
+
+    // `Alt+Entrée` garde tout d'un coup, le bloc et ce qu'il demande.
+    app.open_review(route, &[seg], vec![moved_proposal()]);
+    assert!(app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    assert!(app.review.is_none() && app.current == route);
+    assert_eq!(text_of(&app, "lib/sort.ts"), SORT_PORTED);
+    assert!(text(&app).contains("getDefaultSort(idx)") && app.sheet().unwrap().unresolved() == 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Plusieurs modifications dans le même fichier : chacune se garde ou se refuse
+/// sans déplacer les autres, même quand la première ajoute des lignes.
+#[test]
+fn several_changes_elsewhere_keep_their_places() {
+    let lines = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+    let first = Elsewhere { path: "lib/sort.ts".to_string(), old: lines(&["  if (idx === \"data\") {"]), new: lines(&["  // by rank", "  if (idx === \"data\" || !idx) {"]), why: String::new() };
+    let second = Elsewhere { path: "lib/sort.ts".to_string(), old: lines(&["    return [\"name\"];"]), new: lines(&["    return [\"rank\", \"name\"];"]), why: String::new() };
+    let proposal = || Proposal { elsewhere: vec![first.clone(), second.clone()], ..moved_proposal() };
+    let both = "export function getDefaultSort(idx) {\n  // by rank\n  if (idx === \"data\" || !idx) {\n    return [\"rank\", \"name\"];\n  }\n}\n";
+    let only_first = "export function getDefaultSort(idx) {\n  // by rank\n  if (idx === \"data\" || !idx) {\n    return [\"name\"];\n  }\n}\n";
+    let only_second = "export function getDefaultSort(idx) {\n  if (idx === \"data\") {\n    return [\"rank\", \"name\"];\n  }\n}\n";
+
+    for (keys, expected) in [([KeyCode::Enter, KeyCode::Enter], both), ([KeyCode::Enter, KeyCode::Esc], only_first), ([KeyCode::Esc, KeyCode::Enter], only_second)] {
+        let (dir, mut app) = moved_code("elsewhere-several");
+        let route = app.current;
+        let seg = app.sheet().unwrap().pos().seg;
+        app.open_review(route, &[seg], vec![proposal()]);
+        assert_eq!(text_of(&app, "lib/sort.ts"), both);
+        assert!(screen(&mut app, 140, 16).contains("+2 elsewhere"));
+        key(&mut app, KeyCode::Enter);
+        let shown = screen(&mut app, 140, 16);
+        assert!(shown.contains("elsewhere 1/2 · lib/sort.ts +2 −1"), "{shown}");
+        key(&mut app, keys[0]);
+        // La seconde est là où elle doit être, que la première soit restée ou non.
+        assert_eq!(app.sheet().unwrap().line(), Some("    return [\"rank\", \"name\"];"));
+        assert!(screen(&mut app, 140, 16).contains("elsewhere 2/2 · lib/sort.ts +1 −1"));
+        key(&mut app, keys[1]);
+        assert!(app.review.is_none());
+        assert_eq!(text_of(&app, "lib/sort.ts"), expected);
+        check(&app.files.iter().find(|file| file.beside).unwrap().sheet().unwrap().doc);
+        // `S` rappelle ce qui a été refusé, pas ce qui a été gardé.
+        press(&mut app, "S");
+        assert_eq!(app.confirm.is_some(), expected != both);
+        key(&mut app, KeyCode::Esc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Une modification qui ne trouve pas sa place n'est pas perdue : elle rejoint
+/// ce qu'il reste à vérifier, avec la raison, et ne retient pas l'examen.
+#[test]
+fn a_change_elsewhere_that_cannot_be_placed_is_told() {
+    let (dir, mut app) = moved_code("elsewhere-lost");
+    let route = app.current;
+    let seg = app.sheet().unwrap().pos().seg;
+    // Le fichier a bougé depuis que le modèle l'a lu : ses lignes n'y sont plus.
+    assert!(app.open_beside("lib/sort.ts"));
+    press(&mut app, "jdd");
+    app.current = route;
+    let lost = Elsewhere { path: "a.txt".to_string(), old: vec!["one".to_string()], new: vec!["ONE".to_string()], why: String::new() };
+    let proposal = Proposal { elsewhere: vec![moved_proposal().elsewhere[0].clone(), lost], ..moved_proposal() };
+    app.open_review(route, &[seg], vec![proposal]);
+    let review = app.review.as_ref().unwrap();
+    assert!(review.follows.is_empty() && !review.several());
+    let shown = screen(&mut app, 140, 16);
+    assert!(shown.contains("proposal · Enter keeps it · Esc refuses · e why, and what to check") && !shown.contains(" elsewhere"), "{shown}");
+    press(&mut app, "e");
+    let panel = screen(&mut app, 140, 24);
+    assert!(panel.contains("A change proposed in lib/sort.ts could not be placed: the lines it replaces"), "{panel}");
+    assert!(panel.contains("It was meant to: theirs sorts by rank"), "{panel}");
+    assert!(panel.contains("A change proposed in a.txt could not be placed: that file is in conflict"), "{panel}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// À plusieurs blocs, chaque proposition est suivie de ce qu'elle demande
+/// ailleurs : on juge un bloc et ses suites avant de passer au bloc suivant.
+#[test]
+fn each_block_is_followed_by_what_it_asks_elsewhere() {
+    let base = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+    let dir = make_conflict(
+        "elsewhere-order",
+        &[
+            ("pair.txt", base, Some("a\nB ours\nc\nd\ne\nf\ng\nH ours\ni\n"), Some("a\nB theirs\nc\nd\ne\nf\ng\nH theirs\ni\n")),
+            ("plain.txt", "one\ntwo\n", Some("one\ntwo\n"), Some("one\ntwo\n")),
+        ],
+    );
+    let mut app = open(&dir);
+    while !app.file().is_some_and(|file| file.entry.path == "pair.txt") {
+        app.apply(Action::File(1));
+    }
+    let pair = app.current;
+    let doc = &app.sheet().unwrap().doc;
+    let segs: Vec<usize> = (0..doc.segs.len()).filter(|seg| doc.segs[*seg].kind == Kind::Conflict).collect();
+    let edit = Elsewhere { path: "plain.txt".to_string(), old: vec!["two".to_string()], new: vec!["TWO".to_string()], why: String::new() };
+    // La modification vient avec le second bloc de la demande, qui est le premier du fichier.
+    let proposals = vec![proposal_for(1, "H both"), Proposal { elsewhere: vec![edit], ..proposal_for(0, "B both") }];
+    app.open_review(pair, &segs, proposals);
+    let status = |app: &mut App| screen(app, 150, 16).lines().last().unwrap().to_string();
+    assert!(status(&mut app).contains("block 1/2 · proposal · +1 elsewhere"), "{}", status(&mut app));
+    press(&mut app, "n");
+    assert!(app.beside() && status(&mut app).contains("elsewhere 1/1 · plain.txt +1 −1"), "{}", status(&mut app));
+    // `Tab` n'a pas d'autre idée à montrer pour une modification faite ailleurs.
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.flash(), Some("The other ideas are those of the block: n N go back to it"));
+    press(&mut app, "n");
+    assert!(app.current == pair && status(&mut app).contains("block 2/2 · proposal"), "{}", status(&mut app));
+    assert!(!status(&mut app).contains("+1 elsewhere"), "le second bloc ne demande rien");
+    press(&mut app, "N");
+    assert!(app.beside());
+    press(&mut app, "N");
+    assert!(app.current == pair && status(&mut app).contains("block 1/2"));
+
+    // Garder le premier bloc mène à sa suite, puis au second bloc.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.beside());
+    key(&mut app, KeyCode::Enter);
+    assert!(app.current == pair && status(&mut app).contains("block 2/2"));
+    key(&mut app, KeyCode::Esc);
+    assert!(app.review.is_none());
+    assert_eq!(app.flash(), Some("1 kept, 1 refused · changed too, not saved yet: plain.txt"));
+    assert_eq!(text_of(&app, "plain.txt"), "one\nTWO\n");
+    assert!(text(&app).contains("B both") && !text(&app).contains("H both"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Des touches au hasard pendant l'examen d'une proposition qui touche deux
+/// fichiers : les documents restent sains, et l'examen finit toujours par se
+/// refermer sans rien laisser de bancal.
+#[test]
+fn any_keys_keep_a_review_across_files_sound() {
+    let lines = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+    let extra = Elsewhere { path: "notes.txt".to_string(), old: lines(&["un"]), new: Vec::new(), why: String::new() };
+    let keys = [
+        KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab, KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Char('e'),
+        KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Char('u'), KeyCode::Char('x'), KeyCode::Char('>'), KeyCode::Char('<'),
+        KeyCode::Char('f'), KeyCode::Char('S'), KeyCode::Char('G'), KeyCode::Char('i'), KeyCode::Char('d'), KeyCode::Char('}'),
+    ];
+    let mut seed = 99u32;
+    let mut next = move |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) as usize % below
+    };
+    let (dir, mut app) = moved_code("elsewhere-fuzz");
+    while !app.file().is_some_and(|file| file.entry.path == "lib/route.ts") {
+        app.apply(Action::File(-1));
+    }
+    let route = app.current;
+    for round in 0..40 {
+        // Une nouvelle demande sur le conflit, s'il est encore là pour la recevoir.
+        app.current = route;
+        if app.review.is_none() {
+            let doc = &app.sheet().unwrap().doc;
+            if let Some(seg) = (0..doc.segs.len()).find(|seg| doc.segs[*seg].kind == Kind::Conflict) {
+                let proposal = Proposal { elsewhere: vec![moved_proposal().elsewhere[0].clone(), extra.clone()], ..moved_proposal() };
+                app.open_review(route, &[seg], vec![proposal]);
+            }
+        }
+        for step in 0..30 {
+            if next(9) == 0 {
+                app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+            }
+            key(&mut app, keys[next(keys.len())]);
+            for file in &app.files {
+                if let Some(sheet) = file.sheet() {
+                    check(&sheet.doc);
+                    assert!(sheet.row < sheet.doc.rows().max(1), "tour {round}, pas {step}");
+                }
+            }
+            if step % 3 == 0 {
+                screen(&mut app, 40 + next(120) as u16, 8 + next(40) as u16);
+            }
+        }
+        // On sort de ce qui retient les touches, puis de l'examen.
+        for _ in 0..8 {
+            key(&mut app, KeyCode::Esc);
+        }
+        assert!(app.review.is_none(), "tour {round} : Échap finit par refermer l'examen");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

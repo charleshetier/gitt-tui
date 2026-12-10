@@ -14,7 +14,7 @@ const CONTEXT: usize = 24;
 const COMMITS: usize = 12;
 
 /// Le conflit à régler, tel que `gitmerge` le voit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conflict {
     pub root: PathBuf,
     pub repo: String,
@@ -96,8 +96,15 @@ context, no commentary between the lines. An empty array means the block is \
 removed.
 - why: what each side wanted, and how these lines keep both. A few sentences, \
 no padding.
-- notes: what the reader must check that you could not, above all code you \
-found elsewhere, with its file and line.
+- elsewhere: when the code one side changed now lives in another file — the \
+other side moved or extracted it — the block alone cannot keep both intents: \
+it keeps the call, and the change belongs where the code went. Give that \
+change: the path, old (the lines to replace, copied exactly from read_file \
+without the line numbers, enough of them to be found only once) and new (what \
+replaces them). One entry per place. Only what this conflict requires: no \
+tidying, no other fix.
+- notes: what the reader must check that you could not, with its file and \
+line. A change you can write goes in elsewhere, not here.
 - alternatives: the other defensible resolutions, when the choice depends on \
 something only the reader knows.
 
@@ -106,8 +113,8 @@ cause: a rename, a changed signature, a moved function. Look once, then call \
 propose once per block, with its number in block. Resolve them consistently: \
 what you decide for one must hold for the others.
 
-You read the repository and nothing else: there is no tool that writes, and the \
-reader accepts or refuses your lines themselves.";
+You read the repository and nothing else: there is no tool that writes. The \
+reader accepts or refuses your lines, and each change elsewhere, themselves.";
 
 impl Conflict {
     /// Le dossier du conflit, tel que le modèle le reçoit.

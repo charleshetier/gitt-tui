@@ -163,7 +163,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         }
         // Plusieurs propositions : `n` et `N` passent de l'une à l'autre, et
         // `Alt+Entrée` les garde toutes d'un coup.
-        let several = review.items.len() > 1;
+        let several = review.several();
         let answered = match key.code {
             KeyCode::Enter if alt => Some(Action::AcceptAll),
             KeyCode::Enter => Some(Action::Accept),

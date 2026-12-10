@@ -172,6 +172,8 @@ Press `/` on a diff to search its code. The matches follow the typing; `Enter` k
 
 Run `gitmerge` when a merge, a rebase or a cherry-pick stops on conflicts. It shows one conflicted file at a time; `Tab` and `Shift+Tab` go to the next and previous one.
 
+The header and the two side columns say which branch each side comes from. A side that is the tip of a branch wears its name: `merge: feature → main`. A side that is a commit further down wears the commit, then the branch that holds it: `theirs · d84e5f5 (feature)` for a cherry-pick, or for a rebase that stopped on a commit in the middle of the branch it replays. During a rebase HEAD is detached, so ours is a commit too: `9b8619e (main)` while nothing is replayed yet, then `a1b2c3d (onto main)` — the commits already replayed sit on `main` and belong to no branch. When two branches stop on the same commit, the one you named to git wins. `gitchange` names what arrives the same way in the title of a resolution.
+
 The three columns are aligned block by block. A change made by one side only is already in the result, as git would take it; a conflict waits, with the common ancestor in the result, until you settle it:
 
 - `>` takes ours, `<` takes theirs. In a conflict, taking the other side afterwards adds its lines below the first; taking a side twice keeps that side alone. The same keys work on any changed block, to put a change back or leave it out. The arrows `»` and `«` beside a block do the same with a click.

@@ -126,9 +126,16 @@ impl Conflict {
         };
         text.push_str(&format!("Repository: {}\n{operation}\n", self.repo));
         let facts = facts(&self.root, &self.operation);
+        // Un côté nommé par son commit le dit déjà : `9b8619e (main)`.
+        let side = |name: &str, commit: &str| match name.starts_with(commit) {
+            true => name.to_string(),
+            false => format!("{name} ({commit})"),
+        };
         text.push_str(&format!(
-            "OURS is {} ({}), THEIRS is {} ({}), BASE is their common ancestor ({}).\n",
-            self.ours, facts.ours, self.theirs, facts.theirs, facts.base
+            "OURS is {}, THEIRS is {}, BASE is their common ancestor ({}).\n",
+            side(&self.ours, &facts.ours),
+            side(&self.theirs, &facts.theirs),
+            facts.base
         ));
         text.push_str(&format!(
             "The three versions of the whole file are the git stages: git_show :1:{} for BASE, :2: for OURS, :3: for THEIRS.\n",

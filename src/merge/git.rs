@@ -5,9 +5,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::kit::git::{Head, git, output};
+use crate::kit::git::{git, output};
 
-pub use crate::kit::git::{Incoming, incoming, inside};
+pub use crate::kit::git::{Incoming, head, incoming, inside, ours};
 
 /// Fichier en conflit : son chemin et, dans l'index, le contenu de la base, de
 /// notre version et de celle qui arrive. Il en manque une quand un côté a
@@ -129,15 +129,6 @@ pub fn files(root: &Path) -> Vec<String> {
     // Un fichier en conflit est listé une fois par version que l'index en garde.
     files.dedup();
     files
-}
-
-/// Nom de notre côté : la branche courante.
-pub fn ours_name(head: &Head) -> String {
-    match head {
-        Head::Branch(name) => name.clone(),
-        Head::Detached(oid) => oid.short(),
-        Head::Unborn => "ours".to_string(),
-    }
 }
 
 /// Écrit le résultat dans le fichier de travail.

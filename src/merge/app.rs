@@ -721,7 +721,8 @@ pub struct App {
     pub syntax: bool,
     pub files: Vec<File>,
     pub current: usize,
-    /// Nom de notre côté, et ce qui arrive.
+    /// Nom de notre côté, et ce qui arrive : la branche de chacun, et son
+    /// commit quand il n'en est pas la tête.
     pub ours: String,
     pub incoming: Incoming,
     pub mode: Mode,
@@ -762,7 +763,7 @@ impl App {
     pub fn open(repo: Repo, plain: bool, syntax: bool) -> Result<App> {
         let files = git::unmerged(&repo.root)?;
         let mut app = App {
-            ours: git::ours_name(&repo.head),
+            ours: git::ours(&repo.root, &repo.head),
             incoming: git::incoming(&repo.root),
             repo,
             plain,
@@ -1708,6 +1709,10 @@ impl App {
                     }
                 }
                 self.current = self.files.iter().position(|file| Some(&file.entry.path) == path.as_ref()).unwrap_or(0);
+                // L'opération a pu avancer : un rebase arrêté sur le commit suivant
+                // n'a plus les mêmes côtés.
+                self.repo.head = git::head(&self.repo.root);
+                self.ours = git::ours(&self.repo.root, &self.repo.head);
                 self.incoming = git::incoming(&self.repo.root);
                 (self.mode, self.prompt, self.before_find, self.picker) = (Mode::Normal, None, None, None);
                 self.keys.clear();

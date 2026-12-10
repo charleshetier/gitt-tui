@@ -163,6 +163,77 @@ fn opens_on_the_first_conflict() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Un commit qui n'est la tête d'aucune branche dit dans laquelle il se tient,
+/// de chaque côté : pendant un rebase, HEAD est détaché et ce qui arrive est un
+/// commit du milieu de la branche rejouée.
+#[test]
+fn each_side_names_the_branch_of_its_commit() {
+    let dir = std::env::temp_dir().join(format!("gitmerge-test-sides-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let commit = |text: &str, message: &str| {
+        std::fs::write(dir.join("a.txt"), text).unwrap();
+        assert!(git(&dir, &["add", "-A"]) && git(&dir, &["commit", "-q", "-m", message]), "{message}");
+    };
+    let short = |rev: &str| git_out(&dir, &["rev-parse", "--short=7", rev]).trim().to_string();
+    assert!(git(&dir, &["init", "-q", "-b", "main"]));
+    commit(BASE, "Base");
+    assert!(git(&dir, &["checkout", "-q", "-b", "feature"]));
+    commit(&BASE.replace("two", "TWO theirs"), "Theirs, first");
+    commit(&BASE.replace("two", "TWO theirs").replace("eight", "EIGHT theirs"), "Theirs, second");
+    assert!(git(&dir, &["checkout", "-q", "main"]));
+    commit(&BASE.replace("two", "TWO ours").replace("eight", "EIGHT ours"), "Ours");
+    // Deux branches s'arrêtent sur la tête de main : celle qu'on nomme en
+    // lançant le rebase l'emporte, pas la première de l'alphabet.
+    assert!(git(&dir, &["branch", "abc", "main"]));
+    let (first, main) = (short("feature~1"), short("main"));
+
+    // Le rebase s'arrête sur le premier commit : HEAD est la tête de main.
+    assert!(git(&dir, &["checkout", "-q", "feature"]) && !git(&dir, &["rebase", "main"]));
+    let mut app = open(&dir);
+    let view = screen(&mut app, 140, 12);
+    assert!(view.contains(&format!("rebase: {first} (feature) → {main} (main)")), "{view}");
+    assert!(view.contains(&format!("ours · {main} (main)")) && view.contains(&format!("theirs · {first} (feature)")), "{view}");
+
+    // Le conflit réglé, il s'arrête sur le second, la tête de la branche ; de
+    // notre côté, le commit déjà rejoué n'est à aucune branche, il est posé sur main.
+    std::fs::write(dir.join("a.txt"), BASE.replace("two", "TWO both").replace("eight", "EIGHT ours")).unwrap();
+    assert!(git(&dir, &["add", "-A"]) && !git(&dir, &["-c", "core.editor=true", "rebase", "--continue"]));
+    assert_ne!(short("REBASE_HEAD"), first);
+    press(&mut app, "R");
+    let view = screen(&mut app, 140, 12);
+    assert!(view.contains(&format!("rebase: feature → {} (onto main)", short("HEAD"))), "{view}");
+    assert!(view.contains(&format!("ours · {} (onto main)", short("HEAD"))) && view.contains("theirs · feature "), "{view}");
+    // Sur une colonne étroite, c'est la fin du nom qui reste : la branche.
+    let view = screen(&mut app, 60, 12);
+    assert!(view.contains("ours · … main) ─"), "{view}");
+    assert!(git(&dir, &["rebase", "--abort"]));
+
+    // Un commit repris seul : il vient du milieu de feature.
+    assert!(git(&dir, &["checkout", "-q", "main"]) && !git(&dir, &["cherry-pick", &first]));
+    let view = screen(&mut open(&dir), 140, 12);
+    assert!(view.contains(&format!("cherry-pick: {first} (feature) → main")), "{view}");
+    assert!(view.contains("ours · main ") && view.contains(&format!("theirs · {first} (feature)")), "{view}");
+    assert!(git(&dir, &["cherry-pick", "--abort"]));
+
+    // Une fusion nomme ses deux têtes par leur branche ; quand deux branches
+    // s'arrêtent sur le même commit, c'est celle qu'on a fusionnée.
+    assert!(!git(&dir, &["merge", "feature"]));
+    let view = screen(&mut open(&dir), 140, 12);
+    assert!(view.contains("merge: feature → main") && view.contains("theirs · feature "), "{view}");
+    assert!(git(&dir, &["merge", "--abort"]) && git(&dir, &["branch", "abd", "feature"]));
+    assert!(!git(&dir, &["merge", "feature"]));
+    assert!(screen(&mut open(&dir), 140, 12).contains("merge: feature → main"));
+    assert!(git(&dir, &["merge", "--abort"]) && !git(&dir, &["merge", "abd"]));
+    assert!(screen(&mut open(&dir), 140, 12).contains("merge: abd → main"));
+    // HEAD détaché hors d'un rebase : son commit, et la branche qui le porte.
+    assert!(git(&dir, &["merge", "--abort"]) && git(&dir, &["branch", "-D", "abc", "abd"]));
+    assert!(git(&dir, &["checkout", "-q", "--detach", "main"]) && !git(&dir, &["merge", &first]));
+    let view = screen(&mut open(&dir), 140, 12);
+    assert!(view.contains(&format!("merge: {first} (feature) → {main} (main)")), "{view}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn taking_sides_undo_and_redo() {
     let dir = make_conflict("take", &[]);

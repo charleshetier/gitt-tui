@@ -637,6 +637,26 @@ impl Review {
         (1..=count).map(|step| (self.at as isize + step * delta.signum()).rem_euclid(count) as usize).find(|at| self.verdict(self.order[*at]) == Verdict::Open)
     }
 
+    /// Où mènent les flèches depuis ce qu'on regarde, pour le dire à l'écran :
+    /// ce qui précède à gauche, ce qui suit à droite, parmi ce qui est encore
+    /// à juger. Une proposition qui demande une modification ailleurs se lit
+    /// alors « → change in sort.ts » au-dessus de son bloc, et l'on sait qu'il y
+    /// a un autre fichier à regarder, et par où. Rien quand il n'y a rien d'autre.
+    pub fn ways(&self) -> Option<String> {
+        let name = |at: usize| match self.order[at] {
+            Slot::Block(_) if self.items.len() == 1 => "the block".to_string(),
+            Slot::Block(block) => format!("block {}", block + 1),
+            Slot::Follow(follow) => format!("change in {}", self.follows[follow].edit.path.rsplit('/').next().unwrap_or_default()),
+        };
+        let (before, after) = (self.next_open(-1).filter(|at| *at != self.at)?, self.next_open(1).filter(|at| *at != self.at)?);
+        Some(match before == after {
+            // Une seule autre chose à juger : la flèche dit de quel côté elle est.
+            true if after > self.at => format!("→ {}", name(after)),
+            true => format!("← {}", name(before)),
+            false => format!("← {} · {} →", name(before), name(after)),
+        })
+    }
+
     /// Tout ce qui attend encore prend ce sort.
     fn settle_all(&mut self, verdict: Verdict) {
         for slot in self.order.clone() {

@@ -162,7 +162,9 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             };
         }
         // Plusieurs propositions : `n` et `N` passent de l'une à l'autre, et
-        // `Alt+Entrée` les garde toutes d'un coup.
+        // `Alt+Entrée` les garde toutes d'un coup. Les flèches aussi : ce qu'une
+        // proposition demande dans un autre fichier est « à droite » de son
+        // bloc, et l'écran le montre. `h` et `l` restent au curseur.
         let several = review.several();
         let answered = match key.code {
             KeyCode::Enter if alt => Some(Action::AcceptAll),
@@ -173,6 +175,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
             KeyCode::BackTab => Some(Action::Idea(-1)),
             KeyCode::Char('n') if several && !alt => Some(Action::Judge(1)),
             KeyCode::Char('N') if several && !alt => Some(Action::Judge(-1)),
+            KeyCode::Right if several && !alt && !ctrl => Some(Action::Judge(1)),
+            KeyCode::Left if several && !alt && !ctrl => Some(Action::Judge(-1)),
             _ => None,
         };
         if answered.is_some() {

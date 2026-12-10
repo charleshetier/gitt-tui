@@ -226,10 +226,18 @@ While it works, the block belongs to it: its result turns violet, a spinner runs
 
 **A change elsewhere.** When the model finds that the code one side changed now lives in another file, the lines of the block are only half of the resolution, and a note saying *remember to change sort.ts* is the half that gets lost. So a proposal can carry the other half: for each place, the file, the lines to replace and the lines that replace them. It is still a proposal — the model has no tool that writes — and it is checked before it reaches you: the file must exist and not be in conflict itself, and the lines to replace must be in it once and only once. A change that does not hold goes back to the model, with the reason. If its second try does not hold either, the block is proposed without it, and what failed is told under *To check* rather than applied half-way.
 
-The status bar announces it — `proposal (high) · +1 elsewhere` — and `e` lists each one with its size and its reason. Then they are judged like the blocks, one at a time and each in its own file:
+The status bar announces it — `proposal (high) · +1 elsewhere` — and `e` lists each one with its size and its reason. Above the code, the title of the result says where the arrows lead:
+
+```text
+─ result · …/app/api/search/route.ts ─ → change in sort.ts ─ not saved ─
+```
+
+`→` goes there and `←` comes back, without deciding anything: looking is not keeping. With more to judge the title names both sides, `← block 1 · change in sort.ts →`; on a narrow screen it leaves its room to the path of the file, and the status bar alone recalls `← →`. Outside a review the arrows move the cursor, as they always did, and `h` `l` keep doing so during one.
+
+Then they are judged like the blocks, one at a time and each in its own file:
 
 - `Enter` on the block keeps its lines and takes you to what it asks elsewhere: the other file opens [beside the conflicts](#gitmerge), the proposed lines in violet in the middle, the lines they replace on the left. It is a diff, in the columns you already read.
-- `Enter` keeps that change, `Esc` refuses it and the file is what it was; `n` and `N` look at the others first, `Alt+Enter` keeps everything left.
+- `Enter` keeps that change, `Esc` refuses it and the file is what it was; `←` `→`, or `n` and `N`, look at the others first, `Alt+Enter` keeps everything left.
 - Refusing the block refuses what it asked elsewhere: the change has no reason left. A file opened for the review, and where nothing was kept, closes with it.
 - `Tab` still cycles the other ideas of the block; the changes elsewhere go with the proposal as a whole, and each is yours to refuse.
 - Keeping the block and refusing its change elsewhere is allowed — you may want to write it yourself — but the result may not hold without it. The message says which file was left alone, and `S` asks once before it stages.

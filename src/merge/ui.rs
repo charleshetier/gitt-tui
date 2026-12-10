@@ -56,6 +56,9 @@ const PROPOSED_LINE_SYNTAX: Color = Color::Rgb(88, 24, 140);
 const PROPOSED_WORD_SYNTAX: Color = Color::Rgb(132, 60, 180);
 /// Teinte du texte qui parle de la proposition : la ligne d'état, le panneau.
 const PROPOSED_FG: Color = Color::Indexed(177);
+/// Place laissée au titre du résultat, rôle et chemin, avant d'y dire aussi où
+/// mènent les flèches pendant un examen.
+const WAYS_ROOM: u16 = 30;
 /// Flèches qui prennent un côté.
 const TAKE_LEFT: &str = "»";
 const TAKE_RIGHT: &str = "«";
@@ -264,7 +267,17 @@ fn draw_rule(buf: &mut Buffer, app: &App, cols: Columns, area: Rect) {
     });
     let (text, color) = state.unwrap_or_default();
     let end = cols.mid.1.saturating_sub(1);
-    let state_x = put_right(buf, cols.mid.0 + 12, area.y, end, &format!(" {text}"), Style::new().fg(color));
+    let mut state_x = put_right(buf, cols.mid.0 + 12, area.y, end, &format!(" {text}"), Style::new().fg(color));
+    // Pendant l'examen, où mènent les flèches : c'est ici, au-dessus du code,
+    // qu'on apprend qu'une proposition a une suite dans un autre fichier.
+    // Seulement s'il reste de quoi lire le chemin du fichier : sur un écran
+    // étroit, la ligne d'état le dit seule.
+    if let Some(ways) = app.review.as_ref().and_then(Review::ways).map(|ways| format!(" {ways} "))
+        && state_x.saturating_sub(cols.mid.0) >= width(&ways) + WAYS_ROOM
+    {
+        let style = Style::new().fg(PROPOSED_FG).add_modifier(Modifier::BOLD);
+        state_x = put_right(buf, cols.mid.0 + 12, area.y, state_x.saturating_sub(1), &ways, style);
+    }
     title(buf, (cols.mid.0, state_x), if file.beside { "file" } else { "result" }, &file.entry.path);
 }
 
@@ -797,7 +810,7 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
             }
         };
         if several {
-            text.push_str(" · n N others · Alt+Enter keeps all");
+            text.push_str(" · ← → n N others · Alt+Enter keeps all");
         }
         put(buf, area.x + 1, area.y, end, &text, base.fg(PROPOSED_FG).add_modifier(Modifier::BOLD));
         return;
@@ -1066,7 +1079,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+M N", "Ask the model, N after a note: here or selected; Shift: all"),
     ("Alt+R", "Its reasoning, live or after: tools, tokens, why it stopped"),
     ("Enter Esc", "Keep / refuse a proposal, and each change it asks elsewhere"),
-    ("e Tab n N", "Why, and what to check · another idea · the others to judge"),
+    ("e Tab n N", "Why, to check · another idea · the others to judge, or ← →"),
     ("", ""),
     ("", "Other"),
     ("z  ? q", "Wrap or cut the long lines · this panel · quit"),

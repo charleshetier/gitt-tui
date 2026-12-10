@@ -1576,6 +1576,20 @@ fn a_proposal_carries_its_change_elsewhere() {
     let panel = screen(&mut app, 140, 20);
     assert!(panel.contains("Elsewhere") && panel.contains("lib/sort.ts +2 −2 · to judge") && panel.contains("theirs sorts by rank"), "{panel}");
     press(&mut app, "e");
+    // Au-dessus du code, où mènent les flèches : la suite est à droite. On y
+    // va voir sans rien décider, et l'on en revient par la gauche.
+    let title = |app: &mut App| screen(app, 220, 16).lines().nth(1).unwrap().to_string();
+    assert!(title(&mut app).contains("result · lib/route.ts") && title(&mut app).contains(" → change in sort.ts "), "{}", title(&mut app));
+    // Sur un écran étroit le chemin du fichier garde sa place, et la ligne
+    // d'état dit seule que les flèches mènent ailleurs.
+    let narrow = screen(&mut app, 140, 16);
+    assert!(narrow.contains("result · lib/route.ts") && !narrow.contains("change in sort.ts") && narrow.contains("← → n N others"), "{narrow}");
+    key(&mut app, KeyCode::Right);
+    assert!(app.beside() && app.review.is_some());
+    assert!(title(&mut app).contains("file · lib/sort.ts") && title(&mut app).contains(" ← the block "), "{}", title(&mut app));
+    key(&mut app, KeyCode::Left);
+    assert!(app.current == route && title(&mut app).contains(" → change in sort.ts "));
+    assert_eq!(app.review.as_ref().unwrap().items[0].verdict, crate::merge::app::Verdict::Open, "regarder n'est pas décider");
 
     // `Entrée` garde le bloc, et mène à ce qu'il demande ailleurs : sur deux
     // colonnes, les lignes proposées en violet face à celles qu'elles remplacent.
@@ -1595,9 +1609,17 @@ fn a_proposal_carries_its_change_elsewhere() {
     assert!(screen(&mut app, 140, 20).contains("Ours moved the sort to lib/sort.ts"));
     press(&mut app, "e");
 
+    // Le bloc est jugé : il ne reste rien d'autre vers quoi aller.
+    assert!(!title(&mut app).contains('←') && !title(&mut app).contains('→'), "{}", title(&mut app));
+
     // `Entrée` la garde : l'examen se referme, on revient au conflit.
     key(&mut app, KeyCode::Enter);
     assert!(app.review.is_none() && app.current == route);
+    assert!(!title(&mut app).contains("change in"), "l'examen fini, plus d'indication");
+    // Hors d'un examen, les flèches sont au curseur, comme avant.
+    let col = app.sheet().unwrap().col;
+    key(&mut app, KeyCode::Right);
+    assert!(app.sheet().unwrap().col == col + 1 && app.current == route);
     assert_eq!(app.flash(), Some("Proposal kept · changed too, not saved yet: lib/sort.ts"));
     assert_eq!(text_of(&app, "lib/sort.ts"), SORT_PORTED);
     assert_eq!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap(), SORT_OURS, "toujours rien sur le disque");
@@ -1784,6 +1806,13 @@ fn each_block_is_followed_by_what_it_asks_elsewhere() {
     assert!(app.beside());
     press(&mut app, "N");
     assert!(app.current == pair && status(&mut app).contains("block 1/2"));
+    // À trois, l'écran dit ce qu'il y a de chaque côté.
+    let title = |app: &mut App| screen(app, 240, 16).lines().nth(1).unwrap().to_string();
+    assert!(title(&mut app).contains(" ← block 2 · change in plain.txt → "), "{}", title(&mut app));
+    key(&mut app, KeyCode::Right);
+    assert!(app.beside() && title(&mut app).contains(" ← block 1 · block 2 → "), "{}", title(&mut app));
+    key(&mut app, KeyCode::Left);
+    assert!(app.current == pair);
 
     // Garder le premier bloc mène à sa suite, puis au second bloc.
     key(&mut app, KeyCode::Enter);

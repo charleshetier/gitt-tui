@@ -71,6 +71,9 @@ struct Columns {
     right_bar: u16,
     right_gutter: u16,
     right: (u16, u16),
+    /// Deux colonnes seulement : un fichier ouvert à côté des conflits n'a
+    /// rien à droite, et son résultat prend la place.
+    two: bool,
 }
 
 impl Columns {
@@ -79,7 +82,15 @@ impl Columns {
         let side = (area.width - 4) / 3;
         let left = (area.x, area.x + side);
         let mid = (left.1 + 2, area.right() - side - 2);
-        Columns { left, left_gutter: left.1, left_bar: left.1 + 1, mid, right_bar: mid.1, right_gutter: mid.1 + 1, right: (mid.1 + 2, area.right()) }
+        Columns { left, left_gutter: left.1, left_bar: left.1 + 1, mid, right_bar: mid.1, right_gutter: mid.1 + 1, right: (mid.1 + 2, area.right()), two: false }
+    }
+
+    /// La colonne de gauche reste où elle est d'un fichier à l'autre ; celle du
+    /// milieu va jusqu'au bord, et il n'y a ni filet ni flèche à droite.
+    fn beside(area: Rect) -> Columns {
+        let three = Columns::new(area);
+        let end = area.right();
+        Columns { mid: (three.mid.0, end), right_bar: end, right_gutter: end, right: (end, end), two: true, ..three }
     }
 }
 
@@ -91,7 +102,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         put(buf, area.x, area.y, area.right(), "Window too small", Style::new());
         return;
     }
-    let cols = Columns::new(area);
+    let cols = if app.beside() { Columns::beside(area) } else { Columns::new(area) };
     let body = Rect::new(area.x, area.y + 2, area.width, area.height - 3);
     draw_header(buf, app, Rect::new(area.x, area.y, area.width, 1));
     draw_rule(buf, app, cols, Rect::new(area.x, area.y + 1, area.width, 1));
@@ -115,11 +126,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(FileState::Open(sheet)) => {
             let drawn = draw_sheet(buf, sheet, body, cols, view);
             app.page = body.height as usize;
-            let (left_gutter, right_gutter, code) = (cols.left_gutter, cols.right_gutter, (drawn.code_x, cols.mid.1));
+            // Sans colonne de droite, aucun clic n'y prend rien.
+            let right_gutter = if cols.two { u16::MAX } else { cols.right_gutter };
+            let (left_gutter, code) = (cols.left_gutter, (drawn.code_x, cols.mid.1));
             let wrap = drawn.wrap;
             app.hit = HitMap { body, lines: drawn.lines, left_gutter, right_gutter, code, wrap, ..app.hit.clone() };
             (Vec::new(), drawn.caret)
         }
+        Some(FileState::Refused(why)) if cols.two => (vec![format!("This file does not open here: {why}."), "Shift+Tab goes back to the conflicts.".to_string()], None),
         Some(FileState::Refused(why)) => (
             vec![
                 format!("This conflict cannot be resolved here: {why}."),
@@ -143,6 +157,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.keys.pending() == Some('y') && app.mode == Mode::Normal && !app.help {
         let rows: Vec<MenuRow> = app.copy_menu().into_iter().map(|(key, text, live)| MenuRow::new(key, text, live)).collect();
         draw_rows(buf, Rect::new(area.x, area.y + 2, area.width, area.height.saturating_sub(3)), " Copy ", " Esc to cancel ", &rows, None);
+    }
+    // `f` : les fichiers qui répondent à la saisie, au-dessus d'elle.
+    if let Some(picker) = app.picker.as_ref().filter(|_| app.asking == Asking::Open && app.prompt.is_some()) {
+        let room = Rect::new(area.x, area.y + 2, area.width, area.height.saturating_sub(3));
+        // La liste défile pour garder en vue celui qu'on choisit.
+        let fits = (room.height.saturating_sub(2) as usize).clamp(1, 14);
+        let top = picker.at.saturating_sub(fits - 1);
+        let rows: Vec<MenuRow> = picker.found.iter().skip(top).take(fits).map(|path| MenuRow::new("", tail(path, area.width.saturating_sub(12)), true)).collect();
+        match rows.is_empty() {
+            true => draw_rows(buf, room, " Open a file beside the conflicts ", " Esc to cancel ", &[MenuRow::new("", "no file matches", false)], None),
+            false => draw_rows(buf, room, " Open a file beside the conflicts ", " ↑ ↓ choose · Enter opens ", &rows, Some(picker.at - top)),
+        }
     }
     if app.help {
         draw_help(buf, area, SHORTCUTS);
@@ -205,7 +231,9 @@ fn draw_rule(buf: &mut Buffer, app: &App, cols: Columns, area: Rect) {
     let sheet = file.sheet();
     if sheet.is_some() {
         put(buf, cols.left_bar, area.y, area.right(), "┬", dim);
-        put(buf, cols.right_bar, area.y, area.right(), "┬", dim);
+        if !cols.two {
+            put(buf, cols.right_bar, area.y, area.right(), "┬", dim);
+        }
     }
     // Un titre : son rôle en gras, puis ce que c'est.
     let title = |buf: &mut Buffer, (x, end): (u16, u16), role: &str, what: &str| {
@@ -219,10 +247,14 @@ fn draw_rule(buf: &mut Buffer, app: &App, cols: Columns, area: Rect) {
         return;
     }
     title(buf, cols.left, "ours", &app.ours);
-    title(buf, cols.right, "theirs", &app.incoming.name);
+    if !cols.two {
+        title(buf, cols.right, "theirs", &app.incoming.name);
+    }
     // Au milieu, le fichier et son état : conflits qui restent, résultat non écrit, réglé.
     let state = sheet.map(|sheet| match (sheet.unresolved(), sheet.staged, sheet.dirty) {
         (_, true, _) => ("staged ".to_string(), Color::LightGreen),
+        // À côté des conflits, un fichier qu'on n'a pas touché n'attend rien.
+        (0, _, false) if file.beside && !sheet.saved => ("beside the conflicts ".to_string(), DIM),
         (0, _, true) => ("not saved ".to_string(), Color::Yellow),
         (0, _, false) if sheet.saved => ("saved ".to_string(), Color::LightGreen),
         (0, ..) => ("no conflict left ".to_string(), Color::LightGreen),
@@ -232,7 +264,7 @@ fn draw_rule(buf: &mut Buffer, app: &App, cols: Columns, area: Rect) {
     let (text, color) = state.unwrap_or_default();
     let end = cols.mid.1.saturating_sub(1);
     let state_x = put_right(buf, cols.mid.0 + 12, area.y, end, &format!(" {text}"), Style::new().fg(color));
-    title(buf, (cols.mid.0, state_x), "result", &file.entry.path);
+    title(buf, (cols.mid.0, state_x), if file.beside { "file" } else { "result" }, &file.entry.path);
 }
 
 /// Quelques blocs, sans allocation : une demande n'en porte jamais plus, et la
@@ -421,7 +453,9 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
     let code = num_w + 1;
     let (left_x, mid_x, right_x) = (cols.left.0 + code, cols.mid.0 + code, cols.right.0 + code);
     let room = |x: u16, end: u16| end.saturating_sub(x) as usize;
-    let (left_room, mid_room, right_room) = (room(left_x, cols.left.1), room(mid_x, cols.mid.1), room(right_x, cols.right.1));
+    // Sans colonne de droite, rien n'y limite le repli.
+    let right_room = if cols.two { usize::MAX } else { room(right_x, cols.right.1) };
+    let (left_room, mid_room) = (room(left_x, cols.left.1), room(mid_x, cols.mid.1));
     // Trop étroit, le code ne se replie pas.
     let wrap = view.wrap && left_room.min(mid_room).min(right_room) >= MIN_WRAP;
     let height = body.height as usize;
@@ -448,7 +482,7 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
         let seg = &doc.segs[row.seg];
         let len = |text: Option<&String>| text.map_or(0, |text| edit::shown(text).chars().count());
         let left = len(seg.left.clone().nth(row.line).and_then(|i| doc.ours.get(i)));
-        let right = len(seg.right.clone().nth(row.line).and_then(|i| doc.theirs.get(i)));
+        let right = len(seg.right.clone().nth(row.line).and_then(|i| doc.theirs.get(i)).filter(|_| !cols.two));
         let mid = len(seg.lines.get(row.line)) + usize::from(row.row == cursor_row);
         parts(left, left_room).max(parts(mid, mid_room)).max(parts(right, right_room))
     };
@@ -556,7 +590,9 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 draw_cell(buf, at, y, content, bg, &marks, (skip, part));
             };
             side(buf, (cols.left.0, left_x, cols.left.1), content(left, &left_text, 0), Column::Side(Side::Left), skip(left_room));
-            side(buf, (cols.right.0, right_x, cols.right.1), content(right, &right_text, 2), Column::Side(Side::Right), skip(right_room));
+            if !cols.two {
+                side(buf, (cols.right.0, right_x, cols.right.1), content(right, &right_text, 2), Column::Side(Side::Right), skip(right_room));
+            }
             let mid = (mid_x, y, cols.mid.1);
             let mid_marks = mid_text.as_deref().map(|text| marks(1, text)).unwrap_or_default();
             let mid_bg = tone(seg, Column::Result, palette, easy, touched(1).0, proposed || working).or(on_cursor.then_some((SEL_BG, SEL_BG)));
@@ -611,12 +647,20 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 };
                 let style = Style::new().fg(PROPOSED_FG).add_modifier(Modifier::BOLD);
                 put(buf, cols.left_gutter, y, cols.left_gutter + 1, turning, style);
-                put(buf, cols.right_gutter, y, cols.right_gutter + 1, turning, style);
+                if !cols.two {
+                    put(buf, cols.right_gutter, y, cols.right_gutter + 1, turning, style);
+                }
             }
             // Les flèches, sur la première ligne du bloc, du côté qui a changé.
             if part == 0 && row.line == 0 && !working {
                 for (side, x, arrow) in [(Side::Left, cols.left_gutter, TAKE_LEFT), (Side::Right, cols.right_gutter, TAKE_RIGHT)] {
-                    if seg.changed(side) {
+                    // À côté des conflits, la flèche de gauche remet nos lignes :
+                    // elle se montre dès que le fichier en diffère.
+                    let shown = match cols.two {
+                        true => side == Side::Left && seg.kind != Kind::Equal,
+                        false => seg.changed(side),
+                    };
+                    if shown {
                         let style = match seg.state(side) {
                             State::Pending if easy => Style::new().fg(Color::Yellow),
                             State::Pending => Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD),
@@ -628,7 +672,9 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
                 }
             }
             put(buf, cols.left_bar, y, cols.left_bar + 1, "│", bar);
-            put(buf, cols.right_bar, y, cols.right_bar + 1, "│", bar);
+            if !cols.two {
+                put(buf, cols.right_bar, y, cols.right_bar + 1, "│", bar);
+            }
             // Le bloc qu'on ne peut plus toucher s'efface un peu, le temps que
             // le modèle réponde.
             if working {
@@ -642,7 +688,9 @@ fn draw_sheet(buf: &mut Buffer, sheet: &mut Sheet, body: Rect, cols: Columns, vi
     // Sous la dernière rangée, les filets continuent jusqu'en bas.
     for y in y..bottom {
         put(buf, cols.left_bar, y, cols.left_bar + 1, "│", dim);
-        put(buf, cols.right_bar, y, cols.right_bar + 1, "│", dim);
+        if !cols.two {
+            put(buf, cols.right_bar, y, cols.right_bar + 1, "│", dim);
+        }
     }
     Drawn { lines, wrap, code_x: mid_x, caret }
 }
@@ -664,6 +712,16 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
             Confirm::Reload => format!("{lost}. Read again from git and lose them? y: reload, any other key: stay"),
         };
         put(buf, area.x + 1, area.y, end, &ask, base.fg(Color::Yellow).add_modifier(Modifier::BOLD));
+        return;
+    }
+    // Le fichier à ouvrir à côté se choisit là où se cherche un motif.
+    if let Some(query) = app.prompt.as_ref().filter(|_| app.asking == Asking::Open) {
+        let found = match app.picker.as_ref().map_or(0, |picker| picker.found.len()) {
+            0 => "no file".to_string(),
+            1 => "1 file".to_string(),
+            count => format!("{count} files"),
+        };
+        draw_find_bar(buf, area, "open:", query, true, &format!("{found} · Enter opens · Esc gives it up"));
         return;
     }
     // Une consigne pour le modèle s'écrit là où se cherche un motif.
@@ -756,6 +814,9 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
         }
         Kind::Conflict if seg.pending() => ("conflict", "> ours   < theirs   Space keep as is"),
         Kind::Conflict => ("conflict, settled", "> ours   < theirs"),
+        // À côté des conflits : ce qui diffère de HEAD, par la fusion ou par nous.
+        Kind::Manual if app.beside() => ("edited by hand", "> puts ours back   < the file on disk"),
+        _ if app.beside() => ("differs from ours", "> puts ours back   < the file on disk"),
         Kind::Left => ("changed by ours", "> ours   < theirs"),
         Kind::Right => ("changed by theirs", "> ours   < theirs"),
         Kind::Both => ("same change on both sides", "> ours   < theirs"),
@@ -942,7 +1003,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("↑ ↓  j k", "Move the cursor; PgUp PgDn by a page; g G first / last line"),
     ("← →  h l", "Move in the line; 0 $ ^ its ends; w b e by word, or a click"),
     ("n N  } {", "Next / previous conflict · change; matches during a search"),
-    ("Tab", "Next conflicted file; Shift+Tab: previous"),
+    ("Tab  f", "Next file, Shift+Tab: previous · f opens a file beside"),
     ("/  L", "Search the result · history of the block, or of the file"),
     ("", ""),
     ("", "Merge"),

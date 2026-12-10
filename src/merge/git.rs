@@ -94,6 +94,49 @@ pub fn versions(root: &Path, file: &Unmerged) -> Result<Versions, String> {
     })
 }
 
+/// Un fichier que la fusion ne met pas en conflit, ouvert à côté : la version
+/// de HEAD, et le fichier tel qu'il est sur le disque — celui que git a déjà
+/// fusionné seul, s'il l'a fait. Un fichier que HEAD n'a pas est tout entier
+/// nouveau. L'erreur dit pourquoi il ne s'ouvre pas ici.
+pub fn beside(root: &Path, path: &str) -> Result<Versions, String> {
+    if !inside(path) {
+        return Err("the path must stay inside the repository".to_string());
+    }
+    let Ok(work) = std::fs::read(root.join(path)) else {
+        return Err("there is no such file in the working tree".to_string());
+    };
+    if work.contains(&0) {
+        return Err("this is a binary file".to_string());
+    }
+    let work = String::from_utf8(work).map_err(|_| "this file is not UTF-8 text".to_string())?;
+    let head = git(root).args(["cat-file", "blob", &format!("HEAD:{path}")]).output().map_err(|err| format!("cannot run git: {err}"))?;
+    let head = match head.status.success() {
+        true if head.stdout.contains(&0) => return Err("this is a binary file".to_string()),
+        true => String::from_utf8(head.stdout).map_err(|_| "this file is not UTF-8 text".to_string())?,
+        // HEAD ne le connaît pas : il arrive avec la fusion, ou vient d'être créé.
+        false => String::new(),
+    };
+    Ok(Versions { crlf: work.contains("\r\n"), base: head.clone(), ours: head, theirs: work, edited: false })
+}
+
+/// Un chemin qui reste sous la racine du dépôt : rien d'absolu, aucun `..`.
+pub fn inside(path: &str) -> bool {
+    let path = Path::new(path);
+    !path.as_os_str().is_empty() && !path.is_absolute() && path.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Les fichiers du dépôt qu'on peut ouvrir à côté des conflits : ceux que git
+/// suit, et ceux qu'il ne suit pas encore sans les ignorer. Chacun une fois,
+/// dans l'ordre des chemins.
+pub fn files(root: &Path) -> Vec<String> {
+    let listed = output(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
+    let mut files: Vec<String> = listed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
+    files.sort();
+    // Un fichier en conflit est listé une fois par version que l'index en garde.
+    files.dedup();
+    files
+}
+
 /// Nom de notre côté : la branche courante.
 pub fn ours_name(head: &Head) -> String {
     match head {
@@ -134,5 +177,11 @@ mod tests {
         // Un lien symbolique n'est pas un texte à fusionner.
         assert!(!parse_unmerged("120000 aaa 2\tlink\x00100644 bbb 3\tlink\x00")[0].regular);
         assert!(parse_unmerged("").is_empty());
+    }
+
+    #[test]
+    fn paths_stay_inside_the_repository() {
+        assert!(inside("src/lib/sort.ts") && inside("a.txt"));
+        assert!(!inside("../a.txt") && !inside("src/../../a.txt") && !inside("/etc/passwd") && !inside(""));
     }
 }

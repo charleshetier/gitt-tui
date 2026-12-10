@@ -9,7 +9,7 @@ use crate::kit::Tool;
 use crate::kit::config::config;
 use crate::kit::edit::{Edit, Entry, Mode, Read, held};
 use crate::kit::term::Screen;
-use crate::merge::app::{Action, App};
+use crate::merge::app::{Action, App, Asking};
 use crate::merge::model::Side;
 use crate::merge::ui;
 
@@ -97,6 +97,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("propose-all-with-a-note", "alt+N"),
     ("reasoning", "alt+r"),
     ("history", "L"),
+    ("open-file", "f"),
 ];
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
@@ -112,9 +113,13 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         return matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')).then_some(Action::Help);
     }
     if app.prompt.is_some() {
+        // Dans une liste où l'on choisit, les flèches et `Tab` la parcourent.
+        let choosing = app.asking == Asking::Open;
         return Some(match key.code {
             KeyCode::Char('v') if ctrl => Action::PromptPaste,
             KeyCode::Char(c) if !ctrl && !alt => Action::PromptKey(c),
+            KeyCode::Up | KeyCode::BackTab if choosing => Action::PromptMove(-1),
+            KeyCode::Down | KeyCode::Tab if choosing => Action::PromptMove(1),
             KeyCode::Backspace => Action::PromptBackspace,
             KeyCode::Enter => Action::PromptSubmit,
             KeyCode::Esc => Action::PromptCancel,
@@ -262,6 +267,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Char('R') => Action::Reload,
         KeyCode::Char('z') => Action::Wrap,
         KeyCode::Char('L') => Action::History,
+        KeyCode::Char('f') => Action::Open,
         KeyCode::Char('/') => Action::Find,
         KeyCode::Char('v') => Action::Pick { lines: false },
         KeyCode::Char('V') => Action::Pick { lines: true },

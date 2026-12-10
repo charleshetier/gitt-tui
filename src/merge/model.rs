@@ -337,6 +337,18 @@ impl Doc {
         Doc { ours, theirs, segs, crlf, newline: newline || their_newline }
     }
 
+    /// Un fichier que la fusion ne met pas en conflit, ouvert à côté de ceux
+    /// qu'elle arrête : la version de HEAD à gauche, et dans le résultat le
+    /// fichier tel qu'il est sur le disque. Rien n'y attend ; ce qui diffère de
+    /// HEAD est déjà pris, et tout ce qu'on y écrit est une retouche. Les fins
+    /// de ligne sont celles du fichier de travail, pour le rendre tel quel.
+    pub fn beside(head: &str, work: &str) -> Doc {
+        let mut doc = Doc::new(head, head, work);
+        let (_, crlf, newline) = split_lines(work);
+        (doc.crlf, doc.newline) = (crlf, newline);
+        doc
+    }
+
     /// Lignes du résultat, dans l'ordre.
     pub fn lines(&self) -> impl Iterator<Item = &str> {
         self.segs.iter().flat_map(|seg| &seg.lines).map(String::as_str)
@@ -1294,6 +1306,22 @@ mod tests {
         assert!(word_marks("a", "").is_empty());
         // Les rangs sont ceux des caractères, accents compris.
         assert_eq!(word_marks("été chaud", "été froid"), vec![4..9]);
+    }
+
+    #[test]
+    fn a_file_beside_the_conflicts() {
+        // Le fichier de travail diffère de HEAD : c'est déjà pris, rien n'attend.
+        let doc = Doc::beside("a\nb\nc\n", "a\nB\nc\nd");
+        assert_eq!(kinds(&doc), [Kind::Equal, Kind::Right, Kind::Equal, Kind::Right]);
+        assert_eq!(doc.unresolved(), 0);
+        // Rendu tel qu'il était sur le disque, fin de ligne manquante comprise.
+        assert_eq!(doc.text(), "a\nB\nc\nd");
+        assert_eq!(Doc::beside("a\n", "a\r\nb\r\n").text(), "a\r\nb\r\n");
+        // Un fichier que HEAD n'a pas : tout y est nouveau.
+        let new = Doc::beside("", "x\ny\n");
+        assert_eq!((kinds(&new), new.text().as_str()), (vec![Kind::Right], "x\ny\n"));
+        // Identique à HEAD : un seul passage commun.
+        assert_eq!(kinds(&Doc::beside("a\nb\n", "a\nb\n")), [Kind::Equal]);
     }
 
     #[test]

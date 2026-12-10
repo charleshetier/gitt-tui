@@ -96,7 +96,10 @@ fn make_conflict(name: &str, files: &[Versions]) -> PathBuf {
     let write = |pick: fn(&Versions) -> Option<String>| {
         for file in &all {
             match pick(file) {
-                Some(text) => std::fs::write(dir.join(file.0), text).unwrap(),
+                Some(text) => {
+                    std::fs::create_dir_all(dir.join(file.0).parent().unwrap()).unwrap();
+                    std::fs::write(dir.join(file.0), text).unwrap();
+                }
                 None => drop(std::fs::remove_file(dir.join(file.0))),
             }
         }
@@ -317,7 +320,7 @@ fn saving_writes_the_file_and_staging_resolves_it() {
     press(&mut app, "<S");
     assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "alpha\nbeta theirs\n");
     assert_eq!(git_out(&dir, &["ls-files", "-u"]), "");
-    assert_eq!(app.flash(), Some("Staged b.txt · every conflict is resolved: git commit concludes the merge"));
+    assert_eq!(app.flash(), Some("Staged b.txt · all is resolved: gitchange shows what you decided, git commit concludes the merge"));
     assert!(screen(&mut app, 120, 16).contains("staged"));
     // La fusion se conclut par un commit ordinaire.
     assert!(git(&dir, &["commit", "-q", "--no-edit"]));
@@ -337,7 +340,7 @@ fn tab_walks_the_files_and_keeps_their_results() {
     assert_eq!(app.current, 1);
     assert_eq!(text(&app), "alpha\nbeta\n");
     key(&mut app, KeyCode::Tab);
-    assert_eq!((app.current, app.flash()), (1, Some("Last conflicted file")));
+    assert_eq!((app.current, app.flash()), (1, Some("Last conflicted file · f opens another file beside")));
     // `n` reste dans le fichier : il va à son conflit.
     press(&mut app, "gn");
     assert_eq!((app.current, app.sheet().unwrap().line()), (1, Some("beta")));
@@ -1353,4 +1356,175 @@ fn the_history_of_a_conflict_shows_both_sides() {
     app.waiting_on(seg);
     press(&mut app, "L");
     assert!(app.history.is_some());
+}
+
+const ROUTE_BASE: &str = "function route(q, idx) {\n  if (idx === \"data\") {\n    sort = [\"name\"];\n  }\n}\n";
+const ROUTE_OURS: &str = "function route(q, idx) {\n  sort = getDefaultSort(idx);\n}\n";
+const ROUTE_THEIRS: &str = "function route(q, idx) {\n  if (idx === \"data\" || !idx) {\n    sort = [\"rank\", \"name\"];\n  }\n}\n";
+const SORT_OURS: &str = "export function getDefaultSort(idx) {\n  if (idx === \"data\") {\n    return [\"name\"];\n  }\n}\n";
+
+/// Du code qui a changé de fichier : `main` a sorti le tri de `route.ts` dans
+/// `sort.ts`, que `feature` a changé sur place. Le conflit est dans `route.ts` ;
+/// ce que `feature` voulait doit se reporter dans `sort.ts`, que la fusion
+/// n'arrête pas. `notes.txt` est fusionné par git, sans conflit. Le dépôt, et
+/// l'outil ouvert sur `route.ts`.
+fn moved_code(name: &str) -> (PathBuf, App) {
+    let dir = make_conflict(
+        name,
+        &[
+            ("lib/route.ts", ROUTE_BASE, Some(ROUTE_OURS), Some(ROUTE_THEIRS)),
+            ("lib/sort.ts", "", Some(SORT_OURS), Some("")),
+            ("notes.txt", "un\n", Some("un\n"), Some("un\ndeux\n")),
+        ],
+    );
+    let mut app = open(&dir);
+    while !app.file().is_some_and(|file| file.entry.path == "lib/route.ts") {
+        app.apply(Action::File(1));
+    }
+    (dir, app)
+}
+
+/// `f` ouvre un fichier que la fusion n'arrête pas, à côté des conflits : sur
+/// deux colonnes, la version de HEAD et le fichier, qu'on édite comme un
+/// résultat. C'est de quoi reporter à la main ce qu'un conflit demande ailleurs.
+#[test]
+fn a_file_opens_beside_the_conflicts() {
+    let (dir, mut app) = moved_code("beside");
+    let route = app.current;
+
+    // `f` : la liste suit la saisie, le nom du fichier d'abord.
+    press(&mut app, "f");
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("Open a file beside the conflicts") && shown.contains("open:"), "{shown}");
+    assert!(shown.contains("a.txt") && shown.contains("lib/sort.ts") && shown.contains("notes.txt"), "{shown}");
+    press(&mut app, "zzz");
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("no file matches") && shown.contains("no file ·"), "{shown}");
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Backspace);
+    }
+    press(&mut app, "SORT");
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("lib/sort.ts") && shown.contains("1 file ·") && !shown.contains("notes.txt"), "{shown}");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.prompt.is_none() && app.picker.is_none());
+    assert!(app.beside() && app.file().unwrap().entry.path == "lib/sort.ts");
+    assert_eq!(text(&app), SORT_OURS);
+
+    // Deux colonnes : la nôtre et le fichier. Rien à droite, rien qui attende.
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("ours · main") && shown.contains("file · lib/sort.ts") && shown.contains("beside the conflicts"), "{shown}");
+    assert!(!shown.contains("theirs") && shown.contains(&format!("file {}/{}", app.current + 1, app.files.len())), "{shown}");
+    assert_eq!(shown.lines().nth(3).unwrap().matches('│').count(), 1, "un seul filet : {shown}");
+    assert!(!app.file().unwrap().staged() && app.file().unwrap().settled(), "il n'attend rien tant qu'on n'y touche pas");
+
+    // On y écrit comme dans un résultat : la retouche se voit, face à ce qu'elle remplace.
+    press(&mut app, "j");
+    press(&mut app, "A");
+    press(&mut app, " // ported");
+    key(&mut app, KeyCode::Esc);
+    assert!(text(&app).contains("if (idx === \"data\") { // ported\n"), "{}", text(&app));
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("not saved") && shown.contains("edited by hand") && shown.contains("> puts ours back"), "{shown}");
+    assert!(!app.file().unwrap().settled(), "retouché, il attend d'être remis à git");
+    // `>` remet nos lignes, `u` revient à la retouche.
+    press(&mut app, ">");
+    assert_eq!(text(&app), SORT_OURS);
+    press(&mut app, "u");
+    assert!(text(&app).contains("// ported"));
+    check(&app.sheet().unwrap().doc);
+
+    // `Maj+Tab` retourne aux conflits ; `f` sur un fichier déjà ouvert y revient.
+    key(&mut app, KeyCode::BackTab);
+    assert!(!app.beside());
+    app.open_beside("lib/sort.ts");
+    assert!(app.beside() && text(&app).contains("// ported"), "le même document, pas un autre");
+    let files = app.files.len();
+    assert!(app.open_beside("lib/route.ts") && app.current == route && app.files.len() == files, "un conflit ne s'ouvre pas deux fois");
+
+    // `S` sur le conflit mène au fichier retouché : il reste à remettre à git.
+    press(&mut app, ">S");
+    assert_eq!(app.flash(), Some("Staged lib/route.ts · 3 files left"));
+    while !app.beside() {
+        app.apply(Action::File(1));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap(), SORT_OURS, "rien n'est écrit avant qu'on le demande");
+    press(&mut app, "S");
+    assert!(std::fs::read_to_string(dir.join("lib/sort.ts")).unwrap().contains("// ported"));
+    assert!(git_out(&dir, &["diff", "--cached", "--name-only", "HEAD"]).contains("lib/sort.ts"));
+    assert!(app.files.iter().find(|file| file.beside).unwrap().settled());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Un fichier que git a fusionné seul s'ouvre tel qu'il est sur le disque : ce
+/// que la fusion y apporte est déjà pris, et le fichier n'attend rien. Il ne
+/// retient pas la conclusion, et `R` le garde ouvert.
+#[test]
+fn a_file_merged_by_git_opens_as_it_is() {
+    let (dir, mut app) = moved_code("beside-merged");
+    assert!(app.open_beside("notes.txt"));
+    assert_eq!(text(&app), "un\ndeux\n");
+    let doc = &app.sheet().unwrap().doc;
+    assert_eq!(doc.segs.iter().map(|seg| seg.kind).collect::<Vec<_>>(), [Kind::Equal, Kind::Right]);
+    assert_eq!(app.sheet().unwrap().row, 0, "il s'ouvre en haut");
+    press(&mut app, "}");
+    let shown = screen(&mut app, 120, 20);
+    assert!(shown.contains("differs from ours") && shown.contains("> puts ours back"), "{shown}");
+    // `>` remet notre version de ces lignes ; `<`, le fichier du disque.
+    press(&mut app, ">");
+    assert_eq!(text(&app), "un\n");
+    press(&mut app, "<");
+    assert_eq!(text(&app), "un\ndeux\n");
+    press(&mut app, "uu");
+    assert!(!app.sheet().unwrap().dirty || text(&app) == "un\ndeux\n");
+
+    // Ce qui ne s'ouvre pas le dit, et n'entre pas dans la liste.
+    let files = app.files.len();
+    assert!(!app.open_beside("nowhere.txt") && !app.open_beside("../outside.txt"));
+    assert_eq!(app.files.len(), files);
+    assert!(app.flash().unwrap().contains("does not open here"), "{:?}", app.flash());
+
+    // `R` relit les conflits et garde le fichier ouvert à côté.
+    press(&mut app, "R");
+    key(&mut app, KeyCode::Char('y'));
+    assert!(app.files.iter().any(|file| file.beside && file.entry.path == "notes.txt"));
+    assert_eq!(app.files.iter().filter(|file| !file.beside).count(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Des touches au hasard dans un fichier ouvert à côté : le document reste
+/// sain, à toute taille d'écran, liste des fichiers comprise.
+#[test]
+fn any_keys_keep_a_file_beside_sound() {
+    let (dir, mut app) = moved_code("beside-fuzz");
+    let keys = [
+        KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Char('>'), KeyCode::Char('<'), KeyCode::Char('x'), KeyCode::Char('i'),
+        KeyCode::Char('a'), KeyCode::Char('o'), KeyCode::Char('O'), KeyCode::Char('d'), KeyCode::Char('u'), KeyCode::Char('A'),
+        KeyCode::Char(' '), KeyCode::Char('}'), KeyCode::Char('{'), KeyCode::Char('G'), KeyCode::Char('g'), KeyCode::Char('w'),
+        KeyCode::Char('n'), KeyCode::Char('l'), KeyCode::Char('h'), KeyCode::Char('$'), KeyCode::Char('z'), KeyCode::Char('f'),
+        KeyCode::Char('m'), KeyCode::Char('M'), KeyCode::Char('p'), KeyCode::Char('V'), KeyCode::Char('y'),
+        KeyCode::Esc, KeyCode::Enter, KeyCode::Backspace, KeyCode::Delete, KeyCode::Up, KeyCode::Down, KeyCode::Left,
+        KeyCode::Right, KeyCode::PageDown, KeyCode::PageUp, KeyCode::Esc, KeyCode::Backspace,
+    ];
+    let mut seed = 7u32;
+    let mut next = move |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) as usize % below
+    };
+    for path in ["lib/sort.ts", "notes.txt"] {
+        assert!(app.open_beside(path));
+        for step in 0..600 {
+            key(&mut app, keys[next(keys.len())]);
+            if let Some(sheet) = app.sheet() {
+                check(&sheet.doc);
+                assert!(sheet.row < sheet.doc.rows().max(1), "{path}, pas {step}");
+            }
+            if step % 5 == 0 {
+                screen(&mut app, 40 + next(120) as u16, 8 + next(40) as u16);
+            }
+        }
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Esc);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -92,13 +92,21 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn new(versions: &Versions, path: &str, syntax: bool) -> Sheet {
-        let mut doc = Doc::new(&versions.base, &versions.ours, &versions.theirs);
-        doc.crlf |= versions.crlf;
+    fn new(versions: &Versions, path: &str, syntax: bool, beside: bool) -> Sheet {
+        let doc = match beside {
+            true => Doc::beside(&versions.ours, &versions.theirs),
+            false => {
+                let mut doc = Doc::new(&versions.base, &versions.ours, &versions.theirs);
+                doc.crlf |= versions.crlf;
+                doc
+            }
+        };
         let tinter = || Tinter::new(syntax.then_some(path));
-        // Le curseur va au premier conflit, ou au premier changement.
+        // Le curseur va au premier conflit, ou au premier changement. Un fichier
+        // ouvert à côté s'ouvre en haut : on y vient chercher un endroit qu'on
+        // a en tête, pas ce que la fusion y a changé.
         let first = doc.segs.iter().position(|seg| seg.pending()).or_else(|| doc.segs.iter().position(|seg| seg.kind != Kind::Equal));
-        let row = first.map_or(0, |seg| doc.seg_row(seg));
+        let row = first.filter(|_| !beside).map_or(0, |seg| doc.seg_row(seg));
         Sheet {
             doc,
             row,
@@ -215,10 +223,14 @@ impl Sheet {
     }
 }
 
-/// Fichier en conflit, lu quand on y arrive.
+/// Fichier en conflit, lu quand on y arrive ; ou fichier ouvert à côté.
 pub struct File {
     pub entry: Unmerged,
     pub state: FileState,
+    /// La fusion ne l'arrête pas : on l'a ouvert à côté des conflits, pour y
+    /// reporter ce qu'un conflit demande ailleurs. À gauche la version de
+    /// HEAD, au milieu le fichier ; il n'y a pas de colonne de droite.
+    pub beside: bool,
 }
 
 pub enum FileState {
@@ -249,6 +261,76 @@ impl File {
 
     pub fn staged(&self) -> bool {
         self.sheet().is_some_and(|sheet| sheet.staged)
+    }
+
+    fn conflicted(entry: Unmerged) -> File {
+        File { entry, state: FileState::Unread, beside: false }
+    }
+
+    fn opened_beside(path: &str) -> File {
+        let entry = Unmerged { path: path.to_string(), stages: [None, None, None], regular: true };
+        File { entry, state: FileState::Unread, beside: true }
+    }
+
+    /// Plus rien n'y attend. Un conflit doit être remis à git ; un fichier
+    /// ouvert à côté n'attend que si on l'a retouché, jusqu'à ce qu'il le soit
+    /// aussi — sans quoi le commit de la fusion partirait sans lui.
+    pub fn settled(&self) -> bool {
+        match (self.beside, self.sheet()) {
+            (false, _) => self.staged(),
+            (true, Some(sheet)) => sheet.staged || !(sheet.dirty || sheet.saved),
+            (true, None) => true,
+        }
+    }
+}
+
+/// Fichiers proposés au plus par le choix d'un fichier.
+const MAX_FOUND: usize = 60;
+
+/// `f` : le choix d'un fichier du dépôt, à ouvrir à côté des conflits. La
+/// saisie du bas tient ce qu'on cherche ; la liste suit à chaque touche.
+pub struct Picker {
+    all: Vec<String>,
+    /// Ceux qui répondent à la saisie, les meilleurs d'abord.
+    pub found: Vec<String>,
+    /// Celui que `Entrée` ouvrira.
+    pub at: usize,
+}
+
+impl Picker {
+    fn new(all: Vec<String>) -> Picker {
+        let mut picker = Picker { all, found: Vec::new(), at: 0 };
+        picker.search("");
+        picker
+    }
+
+    /// Les chemins qui contiennent chaque mot de la saisie, sans égard à la
+    /// casse. Ceux dont le nom du fichier y répond passent devant ceux dont
+    /// seul un dossier y répond, et les plus courts d'abord.
+    fn search(&mut self, query: &str) {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut found: Vec<(u8, usize, &String)> = self
+            .all
+            .iter()
+            .filter_map(|path| {
+                let low = path.to_lowercase();
+                if !words.iter().all(|word| low.contains(word)) {
+                    return None;
+                }
+                let name = low.rsplit('/').next().unwrap_or(&low);
+                let rank = match words.is_empty() {
+                    true => 0,
+                    false if words.iter().all(|word| name.starts_with(word)) => 0,
+                    false if words.iter().all(|word| name.contains(word)) => 1,
+                    false => 2,
+                };
+                // Sans saisie, l'ordre des chemins : on parcourt le dépôt.
+                Some((rank, if words.is_empty() { 0 } else { path.len() }, path))
+            })
+            .collect();
+        found.sort();
+        self.found = found.into_iter().take(MAX_FOUND).map(|(_, _, path)| path.clone()).collect();
+        self.at = 0;
     }
 }
 
@@ -299,8 +381,12 @@ pub enum Action {
     Edit(Edit),
     /// `n` / `N` : conflit suivant ou précédent ; pendant une recherche, occurrence.
     Next(isize),
-    /// `Tab` / `Maj+Tab` : fichier en conflit suivant ou précédent.
+    /// `Tab` / `Maj+Tab` : fichier suivant ou précédent, en conflit ou ouvert à côté.
     File(isize),
+    /// `f` : ouvrir un fichier du dépôt à côté des conflits.
+    Open,
+    /// Dans une liste où l'on choisit : monter ou descendre.
+    PromptMove(isize),
     /// `}` / `{` : changement suivant ou précédent.
     Change(isize),
     /// `>` / `<` : prendre notre côté, ou celui qui arrive.
@@ -485,6 +571,8 @@ pub enum Asking {
     Find,
     /// Une consigne de plus pour le modèle, lue à la fin.
     Note,
+    /// Un fichier à ouvrir à côté, choisi dans la liste qui suit la saisie.
+    Open,
 }
 
 pub struct App {
@@ -503,6 +591,8 @@ pub struct App {
     /// Recherche ou consigne en cours de saisie.
     pub prompt: Option<String>,
     pub asking: Asking,
+    /// Le choix d'un fichier à ouvrir à côté, pendant sa saisie.
+    pub picker: Option<Picker>,
     /// Sélection en cours dans le résultat.
     pub pick: Option<Pick>,
     /// La consigne en cours de saisie vaut pour tous les conflits du fichier.
@@ -537,7 +627,7 @@ impl App {
             repo,
             plain,
             syntax,
-            files: files.into_iter().map(|entry| File { entry, state: FileState::Unread }).collect(),
+            files: files.into_iter().map(File::conflicted).collect(),
             current: 0,
             mode: Mode::Normal,
             keys: Keys::default(),
@@ -545,6 +635,7 @@ impl App {
             help: false,
             prompt: None,
             asking: Asking::Find,
+            picker: None,
             pick: None,
             note_all: false,
             journal: None,
@@ -632,8 +723,12 @@ impl App {
         let (root, syntax) = (self.repo.root.clone(), self.syntax);
         let Some(file) = self.files.get_mut(self.current) else { return };
         if matches!(file.state, FileState::Unread) {
-            file.state = match git::versions(&root, &file.entry) {
-                Ok(versions) => FileState::Open(Box::new(Sheet::new(&versions, &file.entry.path, syntax))),
+            let versions = match file.beside {
+                true => git::beside(&root, &file.entry.path),
+                false => git::versions(&root, &file.entry),
+            };
+            file.state = match versions {
+                Ok(versions) => FileState::Open(Box::new(Sheet::new(&versions, &file.entry.path, syntax, file.beside))),
                 Err(why) => FileState::Refused(why),
             };
             // Le résultat repart des versions de l'index, pas du fichier de travail.
@@ -673,6 +768,11 @@ impl App {
         // Une proposition à l'examen se juge avant qu'on écrive : elle repart du
         // résultat d'avant à chaque idée essayée, et une retouche s'y perdrait.
         if self.review.is_some() && Self::changes(&action) && !matches!(action, Action::Accept) {
+            self.flash.set("Decide on the proposal first: Enter keeps it, Esc refuses it");
+            return;
+        }
+        // Pendant l'examen, c'est lui qui mène d'un fichier à l'autre.
+        if self.review.is_some() && matches!(action, Action::Open) {
             self.flash.set("Decide on the proposal first: Enter keeps it, Esc refuses it");
             return;
         }
@@ -733,6 +833,13 @@ impl App {
                 self.unpick();
                 self.switch_file(delta);
             }
+            Action::Open => self.open_picker(),
+            Action::PromptMove(delta) => {
+                if let Some(picker) = &mut self.picker {
+                    let last = picker.found.len().saturating_sub(1) as isize;
+                    picker.at = (picker.at as isize + delta).clamp(0, last) as usize;
+                }
+            }
             Action::Change(delta) => self.jump(delta, false),
             // Sur une sélection, ces commandes valent pour chaque bloc qu'elle
             // traverse : la sélection désigne, la touche décide.
@@ -791,21 +898,15 @@ impl App {
             }
             Action::Idea(delta) => self.other_idea(delta),
             Action::PromptKey(c) => {
-                let live = self.asking == Asking::Find;
                 if let Some(query) = &mut self.prompt {
                     query.push(c);
-                    if live {
-                        self.find_live();
-                    }
+                    self.prompt_live();
                 }
             }
             Action::PromptBackspace => {
-                let live = self.asking == Asking::Find;
                 if let Some(query) = &mut self.prompt {
                     query.pop();
-                    if live {
-                        self.find_live();
-                    }
+                    self.prompt_live();
                 }
             }
             Action::PromptPaste => {
@@ -822,10 +923,19 @@ impl App {
                     let note = self.prompt.take();
                     self.propose(self.note_all, note);
                 }
+                Asking::Open => {
+                    self.prompt = None;
+                    let Some(picker) = self.picker.take() else { return };
+                    match picker.found.get(picker.at) {
+                        Some(path) => drop(self.open_beside(path)),
+                        None => self.flash.set("No file of the repository matches"),
+                    }
+                }
             },
             Action::PromptCancel => match self.asking {
                 Asking::Find => self.close_find(false),
                 Asking::Note => self.prompt = None,
+                Asking::Open => (self.prompt, self.picker) = (None, None),
             },
             Action::Click(at) => self.click(at),
             Action::Answer(_) | Action::Redraw => {}
@@ -836,6 +946,60 @@ impl App {
         if let Some(sheet) = self.sheet_mut() {
             act(sheet);
         }
+    }
+
+    /// La saisie a changé : ce qui la suit en direct se remet à jour.
+    fn prompt_live(&mut self) {
+        match self.asking {
+            Asking::Find => self.find_live(),
+            Asking::Open => {
+                let query = self.prompt.clone().unwrap_or_default();
+                if let Some(picker) = &mut self.picker {
+                    picker.search(&query);
+                }
+            }
+            Asking::Note => {}
+        }
+    }
+
+    /// `f` : choisir un fichier du dépôt à ouvrir à côté des conflits.
+    fn open_picker(&mut self) {
+        self.leave_insert();
+        self.pick = None;
+        self.asking = Asking::Open;
+        self.picker = Some(Picker::new(git::files(&self.repo.root)));
+        self.prompt = Some(String::new());
+    }
+
+    /// Ouvre un fichier à côté des conflits, ou y retourne s'il est déjà là —
+    /// en conflit ou non. Faux, et pourquoi, s'il ne s'ouvre pas ici.
+    pub(crate) fn open_beside(&mut self, path: &str) -> bool {
+        self.leave_insert();
+        self.pick = None;
+        if let Some(at) = self.files.iter().position(|file| file.entry.path == path) {
+            self.current = at;
+            self.read_current();
+            return true;
+        }
+        let mut file = File::opened_beside(path);
+        match git::beside(&self.repo.root, path) {
+            Ok(versions) => {
+                file.state = FileState::Open(Box::new(Sheet::new(&versions, path, self.syntax, true)));
+                self.files.push(file);
+                self.current = self.files.len() - 1;
+                self.flash.set(format!("Opened {path} beside the conflicts"));
+                true
+            }
+            Err(why) => {
+                self.flash.set(format!("{path} does not open here: {why}"));
+                false
+            }
+        }
+    }
+
+    /// Le fichier qu'on regarde est ouvert à côté des conflits.
+    pub fn beside(&self) -> bool {
+        self.file().is_some_and(|file| file.beside)
     }
 
     fn back(&mut self) {
@@ -1021,7 +1185,12 @@ impl App {
         // fichier. Un côté qui n'en a aucune n'a que l'historique du fichier.
         let block = self.sheet().and_then(|sheet| sheet.doc.segs.get(sheet.pos().seg)).filter(|segment| segment.kind != Kind::Equal);
         let lines = |range: &Range<usize>| (!range.is_empty()).then_some((range.start + 1, range.end));
-        let (left, right) = block.map_or((None, None), |segment| (lines(&segment.left), lines(&segment.right)));
+        let (left, mut right) = block.map_or((None, None), |segment| (lines(&segment.left), lines(&segment.right)));
+        // À côté des conflits, la colonne de droite est le fichier du disque,
+        // pas la version qui arrive : de ce côté, il reste l'histoire du fichier.
+        if self.beside() {
+            right = None;
+        }
         let sides = match self.incoming.head {
             // Rien ne désigne ce qui arrive — un `stash pop` : il reste notre histoire.
             "" => vec![history::Side { title: "History".to_string(), tip: "HEAD".to_string(), since: None, lines: left }],
@@ -1053,7 +1222,7 @@ impl App {
         vec![
             ('y', "this line", line),
             ('>', "ours, for this block", self.side_lines(Side::Left).is_some()),
-            ('<', "theirs, for this block", self.side_lines(Side::Right).is_some()),
+            ('<', if self.beside() { "the file on disk, for this block" } else { "theirs, for this block" }, self.side_lines(Side::Right).is_some()),
             ('f', "file path", file),
             ('n', "file name", file),
             ('p', "full path, on the disk", file),
@@ -1101,7 +1270,7 @@ impl App {
 
     /// Prend un côté dans le bloc `seg`.
     fn take(&mut self, seg: usize, side: Side) {
-        let mode = self.mode;
+        let (mode, beside) = (self.mode, self.beside());
         let Some(sheet) = self.sheet_mut() else { return };
         let Some(segment) = sheet.doc.segs.get(seg).filter(|segment| segment.kind != Kind::Equal) else {
             self.flash.set("No change under the cursor");
@@ -1117,7 +1286,11 @@ impl App {
         sheet.changed(number);
         sheet.settle(mode);
         sheet.keep_column();
-        let name = if side == Side::Left { "ours" } else { "theirs" };
+        let name = match (side, beside) {
+            (Side::Left, _) => "ours",
+            (Side::Right, false) => "theirs",
+            (Side::Right, true) => "the file on disk",
+        };
         let mut said = if added { format!("Added {name} below") } else { format!("Took {name}") };
         if conflict {
             said = format!("{said} · {}", Self::left_to_do(sheet));
@@ -1261,7 +1434,11 @@ impl App {
         let last = self.files.len().saturating_sub(1) as isize;
         let to = (self.current as isize + delta).clamp(0, last) as usize;
         if to == self.current {
-            self.flash.set(if delta > 0 { "Last conflicted file" } else { "First conflicted file" });
+            self.flash.set(match (delta > 0, self.files.iter().any(|file| file.beside)) {
+                (true, false) => "Last conflicted file · f opens another file beside",
+                (true, true) => "Last file",
+                (false, _) => "First conflicted file",
+            });
             return;
         }
         self.leave_insert();
@@ -1315,13 +1492,17 @@ impl App {
 
     /// Écrit le résultat puis le remet à git : le conflit du fichier est réglé.
     fn stage(&mut self) {
+        let beside = self.beside();
         let Some(sheet) = self.sheet() else { return };
         match sheet.unresolved() {
             0 => {}
             1 => return self.flash.set("1 conflict left: take a side, or Space keeps the result as it is"),
             n => return self.flash.set(format!("{n} conflicts left: take a side, or Space keeps the result as it is")),
         }
-        if (sheet.dirty || !sheet.saved) && !self.write() {
+        // Un fichier ouvert à côté et laissé tel quel n'est pas réécrit : il
+        // est déjà, sur le disque, ce qu'on en montre.
+        let write = if beside { sheet.dirty } else { sheet.dirty || !sheet.saved };
+        if write && !self.write() {
             return;
         }
         let Some(path) = self.file().map(|file| file.entry.path.clone()) else { return };
@@ -1329,18 +1510,28 @@ impl App {
             return self.flash.set(format!("git add: {err:#}"));
         }
         self.with_sheet(|sheet| sheet.staged = true);
-        // Au fichier suivant qui reste à régler, s'il y en a un.
+        // Au fichier suivant qui reste à régler, s'il y en a un : un conflit, ou
+        // un fichier retouché à côté qui n'est pas encore remis à git.
         let count = self.files.len();
-        let next = (1..count).map(|step| (self.current + step) % count).find(|&file| !self.files[file].staged());
+        let next = (1..count).map(|step| (self.current + step) % count).find(|&file| !self.files[file].settled());
         match next {
             Some(file) => {
-                let left = self.files.iter().filter(|file| !file.staged()).count();
+                let left = self.files.iter().filter(|file| !file.settled()).count();
                 self.leave_insert();
                 self.current = file;
                 self.read_current();
                 self.flash.set(format!("Staged {path} · {left} file{} left", if left == 1 { "" } else { "s" }));
             }
-            None => self.flash.set(format!("Staged {path} · every conflict is resolved: {}", self.incoming.conclusion())),
+            None => self.flash.set(format!("Staged {path} · {}", self.conclusion())),
+        }
+    }
+
+    /// Tout est réglé : ce qu'il reste à faire. Quand git garde de quoi le
+    /// montrer, `gitchange` relit d'abord ce qu'on a décidé.
+    fn conclusion(&self) -> String {
+        match crate::kit::git::auto_merge(&self.repo.root) {
+            true => format!("all is resolved: gitchange shows what you decided, {}", self.incoming.conclusion()),
+            false => format!("every conflict is resolved: {}", self.incoming.conclusion()),
         }
     }
 
@@ -1349,13 +1540,20 @@ impl App {
         let path = self.file().map(|file| file.entry.path.clone());
         match git::unmerged(&self.repo.root) {
             Ok(files) => {
-                self.files = files.into_iter().map(|entry| File { entry, state: FileState::Unread }).collect();
+                // Les fichiers ouverts à côté le restent, relus du disque.
+                let beside: Vec<String> = self.files.iter().filter(|file| file.beside).map(|file| file.entry.path.clone()).collect();
+                self.files = files.into_iter().map(File::conflicted).collect();
+                for path in beside {
+                    if !self.files.iter().any(|file| file.entry.path == path) {
+                        self.files.push(File::opened_beside(&path));
+                    }
+                }
                 self.current = self.files.iter().position(|file| Some(&file.entry.path) == path.as_ref()).unwrap_or(0);
                 self.incoming = git::incoming(&self.repo.root);
-                (self.mode, self.prompt, self.before_find) = (Mode::Normal, None, None);
+                (self.mode, self.prompt, self.before_find, self.picker) = (Mode::Normal, None, None, None);
                 self.keys.clear();
                 self.read_current();
-                self.flash.set(match self.files.len() {
+                self.flash.set(match self.files.iter().filter(|file| !file.beside).count() {
                     0 => "No conflicted file left".to_string(),
                     1 => "1 conflicted file".to_string(),
                     n => format!("{n} conflicted files"),

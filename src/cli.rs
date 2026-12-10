@@ -102,7 +102,9 @@ conflict whose two sides changed different words of the same lines is shown in
 ocre: m merges it word to word, M does so for the whole file.
 
 Keys: ↑↓ j k move · n N next / previous conflict · } { next / previous change
-      Tab Shift+Tab next / previous conflicted file
+      Tab Shift+Tab next / previous file
+      f open another file of the repository beside the conflicts, on two
+        columns: ours and the file, edited like a result
       > take ours · < take theirs · the other one then adds its lines below
       m M merge a simple conflict word to word / all of them in the file
       Space keep the result as it is · u undo · Ctrl+R redo

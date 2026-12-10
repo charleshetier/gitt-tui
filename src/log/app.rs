@@ -10,14 +10,14 @@ use ratatui::layout::{Position, Rect};
 
 use crate::kit::Tool;
 use crate::kit::find::Needle;
-use crate::kit::git::output;
+use crate::kit::git::{Incoming, auto_merge, incoming, output};
 use crate::kit::history::{self, History, Lines, Outcome};
 use crate::kit::notice::{Clipboard, Flash};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, SideBySide};
 use crate::log::fold::{Folds, Keeps};
 use crate::log::git::{
-    self, DiffMsg, DiffWorker, FileReq, Filter, Head, Label, LogMsg, LogStream, Meta, MetaReader, RefKind, Repo, Revs,
-    SearchKind,
+    self, Against, DiffMsg, DiffWorker, FileReq, Filter, Head, Label, LogMsg, LogStream, Meta, MetaReader, RefKind, Repo,
+    Revs, SearchKind,
 };
 use crate::log::graph::{GraphStore, Next, Oid, UP};
 use crate::log::hierarchy::{self, BranchRow};
@@ -593,6 +593,9 @@ pub enum Action {
     CycleNodes,
     /// Relit le dépôt : branche courante, refs et historique.
     Refresh,
+    /// `m`, dans `gitchange` pendant une fusion : ce qu'on a résolu soi-même,
+    /// ou tout ce qui diffère de HEAD.
+    ToggleAgainst,
     /// Affiche ou masque les étiquettes des branches distantes.
     /// `z` : replie ou non les lignes trop longues, dans le graphe et dans le code.
     ToggleWrap,
@@ -626,6 +629,12 @@ pub struct App {
     pub repo: Repo,
     /// Outil lancé : il décide de ce que montre l'écran et des touches qui valent.
     pub tool: Tool,
+    /// `gitchange` pendant une fusion, un rebase ou un cherry-pick arrêtés sur
+    /// des conflits : ce qui arrive. git garde alors ce qu'il a fusionné de
+    /// lui-même, et l'on peut ne regarder que ce qu'on a résolu.
+    pub merging: Option<Incoming>,
+    /// Ce à quoi `gitchange` compare le dossier de travail.
+    pub against: Against,
     pub plain: bool,
     /// Coloration syntaxique des diffs ; demande un terminal 24 bits.
     pub syntax: bool,
@@ -725,6 +734,8 @@ impl App {
             diffs: DiffWorker::new(repo.clone()),
             repo,
             tool,
+            merging: None,
+            against: Against::Head,
             plain,
             syntax: true,
             node_style: NodeStyle::Dots,
@@ -783,10 +794,17 @@ impl App {
         // L'identifiant fictif prend la longueur de ceux du dépôt ; à défaut, celle de SHA-1.
         let like = self.labels.keys().next().copied().or_else(|| Oid::from_hex(&"0".repeat(40)));
         let Some(oid) = like.map(|like| Oid::worktree(&like)) else { return };
+        // Pendant une fusion, on vient d'abord voir ce qu'on a résolu : c'est la
+        // question qu'on se pose avant de conclure.
+        self.read_merging();
+        if self.merging.is_some() {
+            self.against = Against::Merge;
+        }
+        self.diffs.compare_to(self.against);
         let req = self.diffs.request_files(oid, None);
         self.pane = Some(Pane {
             oid,
-            meta: Meta { subject: "Uncommitted changes".to_string(), ..Meta::default() },
+            meta: Meta { subject: self.changes_title(), ..Meta::default() },
             files: FilesState::Loading,
             hidden_files: 0,
             file_sel: 0,
@@ -795,6 +813,60 @@ impl App {
             full: None,
             req,
         });
+    }
+
+    /// Relit s'il y a une fusion en cours dont git garde le résultat automatique.
+    /// Sans elle, il ne reste que HEAD à quoi se comparer.
+    fn read_merging(&mut self) {
+        self.merging = auto_merge(&self.repo.root).then(|| incoming(&self.repo.root));
+        if self.merging.is_none() {
+            self.against = Against::Head;
+        }
+    }
+
+    /// Titre de la liste de `gitchange`, selon ce à quoi elle se compare.
+    fn changes_title(&self) -> String {
+        match (&self.merging, self.against) {
+            (Some(incoming), Against::Merge) => format!("Resolution of the {}: {}", incoming.operation, incoming.name),
+            _ => "Uncommitted changes".to_string(),
+        }
+    }
+
+    /// `m` : passe de ce qu'on a résolu à tout ce qui diffère de HEAD, et retour.
+    fn toggle_against(&mut self) {
+        if self.tool != Tool::Changes {
+            return;
+        }
+        self.read_merging();
+        if self.merging.is_none() {
+            return self.set_flash("No merge in progress: the changes are compared to HEAD");
+        }
+        self.against = match self.against {
+            Against::Head => Against::Merge,
+            Against::Merge => Against::Head,
+        };
+        self.reread_changes();
+        self.set_flash(match self.against {
+            Against::Merge => "What you resolved, compared to what git merged on its own",
+            Against::Head => "Everything that is not committed, compared to HEAD",
+        });
+    }
+
+    /// Relit ce qui n'est pas commité : la liste repart de zéro, le diff ouvert
+    /// se referme, puisqu'il ne dit plus la même chose.
+    fn reread_changes(&mut self) {
+        let Some(oid) = self.pane.as_ref().map(|pane| pane.oid).filter(|oid| oid.is_worktree()) else { return };
+        self.close_diff();
+        self.diffs.compare_to(if self.tool == Tool::Changes { self.against } else { Against::Head });
+        let title = (self.tool == Tool::Changes).then(|| self.changes_title());
+        let req = self.diffs.request_files(oid, None);
+        if let Some(pane) = &mut self.pane {
+            pane.files = FilesState::Loading;
+            pane.req = req;
+            if let Some(title) = title {
+                pane.meta.subject = title;
+            }
+        }
     }
 
     /// Niveau de profondeur courant : 1 graphe, 2 fichiers, 3 diff.
@@ -2017,14 +2089,11 @@ impl App {
         // Le commit affiché garde sa place à l'écran, même si sa ligne change. En haut de
         // l'historique, la vue y reste : c'est là qu'arrivent les nouveaux commits.
         // Le détail d'un commit ne change pas, celui du dossier de travail si : il est relu.
-        if let Some(oid) = self.pane.as_ref().map(|pane| pane.oid).filter(|oid| oid.is_worktree()) {
-            self.close_diff();
-            let req = self.diffs.request_files(oid, None);
-            if let Some(pane) = &mut self.pane {
-                pane.files = FilesState::Loading;
-                pane.req = req;
-            }
+        // Une fusion a pu commencer ou se conclure depuis.
+        if self.tool == Tool::Changes {
+            self.read_merging();
         }
+        self.reread_changes();
         // `gitchange` n'a pas d'historique à relire.
         if self.tool == Tool::Log {
             let current = self.pane.as_ref().map(|pane| pane.oid).or_else(|| self.selected_oid());
@@ -2472,6 +2541,7 @@ impl App {
         // Valables dans toutes les vues, hiérarchie des branches comprise.
         match action {
             Action::Refresh => return self.refresh(),
+            Action::ToggleAgainst => return self.toggle_against(),
             Action::ToggleWrap => {
                 self.wrap = !self.wrap;
                 return self.set_flash(if self.wrap { "Long lines wrapped" } else { "Long lines cut" });
@@ -2664,6 +2734,7 @@ impl App {
             Action::PromptKey(_) | Action::PromptBackspace | Action::PromptSubmit | Action::PromptCancel => {}
             // Traitées plus haut, dans toutes les vues.
             Action::Refresh
+            | Action::ToggleAgainst
             | Action::ToggleWrap
             | Action::BranchMenu
             | Action::PickBranches

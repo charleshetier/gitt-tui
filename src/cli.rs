@@ -73,7 +73,12 @@ Keys: ↑↓ j k move · Enter open · Esc go back · q go back, quit from the l
       n N next / previous change, in a diff and in the whole file
       Tab Shift+Tab next / previous file, without leaving the diff
       R read the changes again · z wrap or cut the long lines · ? all shortcuts
-      ←→ h l scroll the diff sideways · PgUp PgDn g G · Ctrl+C quit";
+      ←→ h l scroll the diff sideways · PgUp PgDn g G · Ctrl+C quit
+
+During a merge, a rebase or a cherry-pick stopped on conflicts, the list shows
+what you resolved: the working tree compared to what git merged on its own
+(AUTO_MERGE), the files you changed beside the conflicts included.
+      m what you resolved · all changes since HEAD";
 
 const MERGE_HELP: &str = "\
 gitmerge: resolve the conflicted files of a merge, a rebase or a cherry-pick

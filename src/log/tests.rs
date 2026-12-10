@@ -2783,3 +2783,105 @@ fn pinned_branches_never_take_more_than_a_third() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `develop` a sorti le tri de `route.ts` dans `sort.ts`, que `release` a changé
+/// sur place : la fusion s'arrête sur `route.ts`, et ce que `release` voulait
+/// doit se reporter dans un fichier que le conflit ne touche pas.
+fn make_moved_code(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gitlog-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "develop"]);
+    std::fs::write(dir.join("route.ts"), "function route(q, idx) {\n  if (idx === \"data\") {\n    sort = [\"name\"];\n  }\n}\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "un\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "Base"]);
+    git(&dir, &["checkout", "-q", "-b", "release"]);
+    std::fs::write(dir.join("route.ts"), "function route(q, idx) {\n  if (idx === \"data\" || !idx) {\n    sort = [\"rank\", \"name\"];\n  }\n}\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "un\ndeux\n").unwrap();
+    git(&dir, &["commit", "-q", "-a", "-m", "Tri par rang"]);
+    git(&dir, &["checkout", "-q", "develop"]);
+    std::fs::write(dir.join("route.ts"), "function route(q, idx) {\n  sort = getDefaultSort(idx);\n}\n").unwrap();
+    std::fs::write(dir.join("sort.ts"), "export function getDefaultSort(idx) {\n  if (idx === \"data\") {\n    return [\"name\"];\n  }\n}\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "Le tri dans son fichier"]);
+    let merged = Command::new("git").current_dir(&dir).args(["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "merge", "release"]).output().unwrap();
+    assert!(!merged.status.success(), "la fusion doit s'arrêter sur un conflit");
+    dir
+}
+
+/// Pendant une fusion, `gitchange` montre d'abord ce qu'on a résolu soi-même :
+/// le dossier de travail face à ce que git a fusionné seul. Ce que `release` a
+/// apporté sans conflit n'y est pas ; le report fait à la main dans un fichier
+/// que le conflit ne touchait pas, si. `m` revient à tout ce qui diffère de HEAD.
+#[test]
+fn gitchange_shows_what_a_merge_resolved() {
+    let dir = make_moved_code("resolution");
+    let files_ready = |app: &App| app.pane.as_ref().is_some_and(|p| matches!(p.files, FilesState::Ready(_)));
+    let diff_done = |app: &App| app.pane.as_ref().and_then(|p| p.diff.as_ref()).is_some_and(|d| d.done);
+
+    // Rien n'est encore résolu : la liste est vide, et le dit.
+    let mut app = App::open(Repo::open(&dir).unwrap(), true, Tool::Changes).unwrap();
+    wait(&mut app, "fichiers", files_ready);
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("Resolution of the merge: release"), "{view}");
+    assert!(view.contains("Nothing resolved yet"), "{view}");
+
+    // On garde l'appel dans `route.ts`, et on reporte le tri de `release` dans `sort.ts`.
+    std::fs::write(dir.join("route.ts"), "function route(q, idx) {\n  sort = getDefaultSort(idx);\n}\n").unwrap();
+    std::fs::write(dir.join("sort.ts"), "export function getDefaultSort(idx) {\n  if (idx === \"data\" || !idx) {\n    return [\"rank\", \"name\"];\n  }\n}\n").unwrap();
+    git(&dir, &["add", "route.ts"]);
+    press(&mut app, "R");
+    wait(&mut app, "fichiers", files_ready);
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("what you resolved") && view.contains("m: all changes since HEAD"), "{view}");
+    assert!(view.contains("2 files changed") && view.contains("route.ts") && view.contains("sort.ts"), "{view}");
+    assert!(!view.contains("notes.txt"), "ce que git a fusionné seul n'est pas une résolution : {view}");
+
+    // Le diff de `sort.ts` est le report, et rien d'autre.
+    press(&mut app, "j\n");
+    wait(&mut app, "diff", diff_done);
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("sort.ts") && view.contains("idx === \"data\" || !idx") && view.contains("\"rank\""), "{view}");
+    app.apply(Action::Back { quit: false });
+
+    // `m` : tout ce qui n'est pas commité, face à HEAD — ce que `release` apporte y est.
+    press(&mut app, "m");
+    wait(&mut app, "fichiers", files_ready);
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("Uncommitted changes") && view.contains("m: only what you resolved"), "{view}");
+    assert!(view.contains("notes.txt") && view.contains("sort.ts"), "{view}");
+    press(&mut app, "m");
+    wait(&mut app, "fichiers", files_ready);
+    assert!(screen(&mut app, 120, 14).contains("Resolution of the merge"));
+
+    // La fusion conclue, il ne reste que HEAD à quoi se comparer, et `m` le dit.
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "Fusion de release"]);
+    press(&mut app, "R");
+    wait(&mut app, "fichiers", files_ready);
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("Uncommitted changes") && view.contains("No changes: the working tree matches HEAD"), "{view}");
+    press(&mut app, "m");
+    assert!(screen(&mut app, 120, 14).contains("No merge in progress"));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `gitlog` ne change pas : sa ligne « changes » se compare toujours à HEAD,
+/// fusion en cours ou non.
+#[test]
+fn gitlog_keeps_comparing_to_head_during_a_merge() {
+    let dir = make_moved_code("resolution-log");
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    wait(&mut app, "historique", |app| app.log_done);
+    app.apply(Action::Open);
+    wait(&mut app, "fichiers", |app| app.pane.as_ref().is_some_and(|p| matches!(p.files, FilesState::Ready(_))));
+    let view = screen(&mut app, 120, 14);
+    assert!(view.contains("notes.txt") && view.contains("compared to HEAD") && !view.contains("m:"), "{view}");
+    press(&mut app, "m");
+    assert!(!screen(&mut app, 120, 14).contains("No merge in progress"), "m n'est pas une touche de gitlog");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

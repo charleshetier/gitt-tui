@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::log::diff::{DiffLine, DiffParser, FileEntry, LineKind, parse_files};
 use crate::kit::syntax::Colorizer;
-use crate::kit::git::{git, output};
+use crate::kit::git::{auto_merge, git, output};
 pub use crate::kit::git::{Head, Oid, Repo};
 use crate::log::graph::{Batch, COMMIT, Cell, Layout};
 use crate::log::hierarchy::{self, Branch, BranchRow, Remote};
@@ -513,6 +513,19 @@ pub struct DiffWorker {
     tx: Sender<DiffReq>,
     pub rx: Receiver<DiffMsg>,
     latest: Arc<AtomicU64>,
+    /// Ce qui n'est pas commité se compare à la fusion automatique, et non à HEAD.
+    resolution: Arc<AtomicBool>,
+}
+
+/// Ce à quoi se compare ce qui n'est pas commité.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Against {
+    /// HEAD : tout ce que le prochain commit changera.
+    Head,
+    /// `AUTO_MERGE`, pendant une fusion arrêtée sur des conflits : ce que git a
+    /// fusionné de lui-même. Ce qui en diffère, c'est ce qu'on a résolu — les
+    /// conflits réglés, et tout ce qu'on a retouché ailleurs pour les régler.
+    Merge,
 }
 
 impl DiffWorker {
@@ -522,18 +535,24 @@ impl DiffWorker {
         let (msg_tx, rx) = mpsc::channel::<DiffMsg>();
         let latest = Arc::new(AtomicU64::new(0));
         let latest_in_thread = Arc::clone(&latest);
+        let resolution = Arc::new(AtomicBool::new(false));
+        let resolution_in_thread = Arc::clone(&resolution);
         thread::spawn(move || {
             while let Ok(mut req) = req_rx.recv() {
                 // Seule la dernière demande compte.
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
+                let against = match resolution_in_thread.load(Ordering::SeqCst) {
+                    true => Against::Merge,
+                    false => Against::Head,
+                };
                 let sent = match req {
                     DiffReq::Files { id, oid, filter } => {
-                        let result = list_files(&root, &oid, filter.as_ref()).map_err(|e| format!("{e:#}"));
+                        let result = list_files(&root, &oid, filter.as_ref(), against).map_err(|e| format!("{e:#}"));
                         msg_tx.send(DiffMsg::Files { id, result }).is_ok()
                     }
-                    DiffReq::File { id, req } => stream_diff(&root, id, &req, &latest_in_thread, &msg_tx),
+                    DiffReq::File { id, req } => stream_diff(&root, id, &req, against, &latest_in_thread, &msg_tx),
                     DiffReq::Hierarchy { id, root } => {
                         // Le dépôt est relu : la branche courante a pu changer hors de gitlog.
                         let result = Repo::open(&repo.root)
@@ -547,7 +566,13 @@ impl DiffWorker {
                 }
             }
         });
-        DiffWorker { tx, rx, latest }
+        DiffWorker { tx, rx, latest, resolution }
+    }
+
+    /// Choisit ce à quoi se compare ce qui n'est pas commité, pour les demandes
+    /// qui suivent.
+    pub fn compare_to(&self, against: Against) {
+        self.resolution.store(against == Against::Merge, Ordering::SeqCst);
     }
 
     fn next_id(&self) -> u64 {
@@ -583,9 +608,9 @@ const SHOW_ARGS: [&str; 5] = ["show", "--format=", "--diff-merges=first-parent",
 
 /// Fichiers d'un commit. Une recherche sur les fichiers ou les hunks ne garde que
 /// ceux qui y répondent ; le second nombre compte les fichiers écartés.
-fn list_files(root: &Path, oid: &Oid, filter: Option<&Filter>) -> Result<(Vec<FileEntry>, usize)> {
+fn list_files(root: &Path, oid: &Oid, filter: Option<&Filter>, against: Against) -> Result<(Vec<FileEntry>, usize)> {
     if oid.is_worktree() {
-        return Ok((list_changes(root)?, 0));
+        return Ok((list_changes(root, against)?, 0));
     }
     let hex = oid.to_hex();
     let mut args = SHOW_ARGS.to_vec();
@@ -623,8 +648,13 @@ const MAX_UNTRACKED: usize = 300;
 const MAX_COUNTED_BYTES: u64 = 2_000_000;
 
 /// Ce à quoi se compare ce qui n'est pas commité : HEAD, ou l'arbre vide tant
-/// que le dépôt n'a aucun commit.
-fn changes_base(root: &Path) -> String {
+/// que le dépôt n'a aucun commit ; pendant une fusion, si on le demande, ce que
+/// git a fusionné de lui-même. La fusion a pu se conclure entre-temps : on
+/// revient alors à HEAD plutôt que d'échouer.
+fn changes_base(root: &Path, against: Against) -> String {
+    if against == Against::Merge && auto_merge(root) {
+        return "AUTO_MERGE".to_string();
+    }
     if output(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
         return "HEAD".to_string();
     }
@@ -634,8 +664,8 @@ fn changes_base(root: &Path) -> String {
 
 /// Ce qui n'est pas encore commité : les fichiers suivis qui diffèrent de HEAD,
 /// indexés ou non, puis les fichiers non suivis, marqués `?`.
-fn list_changes(root: &Path) -> Result<Vec<FileEntry>> {
-    let base = changes_base(root);
+fn list_changes(root: &Path, against: Against) -> Result<Vec<FileEntry>> {
+    let base = changes_base(root, against);
     let tracked = output(root, &["diff", "-M", "--raw", "--numstat", "--no-abbrev", base.as_str()])?;
     let mut files = parse_files(&tracked);
     let untracked = output(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -783,12 +813,12 @@ impl HunkSieve {
 
 /// Lit le diff d'un fichier ligne à ligne et l'envoie par tranches.
 /// Renvoie `false` si l'interface n'écoute plus.
-fn stream_diff(root: &Path, id: u64, req: &FileReq, latest: &AtomicU64, tx: &Sender<DiffMsg>) -> bool {
+fn stream_diff(root: &Path, id: u64, req: &FileReq, against: Against, latest: &AtomicU64, tx: &Sender<DiffMsg>) -> bool {
     let meta = |text: String| DiffLine { kind: LineKind::Meta, old: 0, new: 0, text, tints: Vec::new() };
     // Un contexte plus long que tout fichier : le diff porte alors le fichier entier.
     let context = if req.full { "-U1000000" } else { "-U3" };
     let hex = req.oid.to_hex();
-    let base = if req.oid.is_worktree() { changes_base(root) } else { String::new() };
+    let base = if req.oid.is_worktree() { changes_base(root, against) } else { String::new() };
     let mut cmd = git(root);
     if !req.oid.is_worktree() {
         cmd.args(SHOW_ARGS).args(["--no-ext-diff", context, hex.as_str(), "--"]).args(&req.paths);

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::kit::git::{Head, Oid, git, output};
+use crate::kit::git::{Head, git, output};
+
+pub use crate::kit::git::{Incoming, incoming};
 
 /// Fichier en conflit : son chemin et, dans l'index, le contenu de la base, de
 /// notre version et de celle qui arrive. Il en manque une quand un côté a
@@ -90,46 +92,6 @@ pub fn versions(root: &Path, file: &Unmerged) -> Result<Versions, String> {
         crlf: work.contains("\r\n"),
         edited: !work.lines().any(|line| line.starts_with("<<<<<<< ")),
     })
-}
-
-/// L'opération qui a laissé des conflits, et ce qu'elle apporte.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Incoming {
-    /// `merge`, `rebase`, `cherry-pick`, `revert` ; vide quand rien ne le dit
-    /// (un `stash pop`, par exemple).
-    pub operation: &'static str,
-    /// La branche qui arrive, ou à défaut son commit en abrégé.
-    pub name: String,
-    /// La référence que git tient sur ce qui arrive : `MERGE_HEAD` et ses
-    /// pareilles. Vide quand il n'y en a pas.
-    pub head: &'static str,
-}
-
-impl Incoming {
-    /// Ce qui reste à faire une fois tous les conflits réglés.
-    pub fn conclusion(&self) -> &'static str {
-        match self.operation {
-            "merge" => "git commit concludes the merge",
-            "rebase" => "git rebase --continue goes on",
-            "cherry-pick" => "git cherry-pick --continue concludes",
-            "revert" => "git revert --continue concludes",
-            _ => "nothing is left to settle",
-        }
-    }
-}
-
-pub fn incoming(root: &Path) -> Incoming {
-    let heads = [("MERGE_HEAD", "merge"), ("REBASE_HEAD", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")];
-    for (head, operation) in heads {
-        let Ok(hex) = output(root, &["rev-parse", "-q", "--verify", head]) else { continue };
-        let hex = hex.trim();
-        let branch = output(root, &["for-each-ref", "--points-at", hex, "--format=%(refname:short)", "refs/heads", "refs/remotes"])
-            .ok()
-            .and_then(|refs| refs.lines().next().map(str::to_string));
-        let name = branch.or_else(|| Oid::from_hex(hex).map(Oid::short)).unwrap_or_else(|| hex.to_string());
-        return Incoming { operation, name, head };
-    }
-    Incoming { operation: "", name: "theirs".to_string(), head: "" }
 }
 
 /// Nom de notre côté : la branche courante.

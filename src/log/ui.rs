@@ -17,7 +17,7 @@ use crate::kit::paint::{
 };
 use crate::log::app::{App, CodeHit, DiffView, FilesState, Find, HierState, HitMap, NodeStyle, Prompt, Scope, Side};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, NO_LINE, inline_changes};
-use crate::log::git::{Head, Label, RefKind};
+use crate::log::git::{Against, Head, Label, RefKind};
 use crate::log::graph::{COMMIT, Cell, DOWN, LEFT, RIGHT, UP};
 use crate::log::hierarchy::{Remote, Sync};
 
@@ -692,6 +692,7 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
     let list_h = area.height.saturating_sub(3);
     app.pane_height = list_h as usize;
     let plain = app.plain;
+    let (merging, against) = (app.tool == Tool::Changes && app.merging.is_some(), app.against);
     let Some(pane) = &mut app.pane else { return };
 
     // Encadré : le libellé du commit et son auteur sur un fond légèrement tramé.
@@ -706,7 +707,11 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
         put(buf, icon.x, area.y, end, copy_icon(plain), Style::new().bg(CARD_BG));
     }
     let info = if pane.oid.is_worktree() {
-        "working tree and index, compared to HEAD".to_string()
+        match (merging, against) {
+            (true, Against::Merge) => "what you resolved, compared to what git merged on its own · m: all changes since HEAD".to_string(),
+            (true, Against::Head) => "working tree and index, compared to HEAD · m: only what you resolved".to_string(),
+            (false, _) => "working tree and index, compared to HEAD".to_string(),
+        }
     } else {
         format!("{} · {}", pane.meta.author, relative(now_secs(), pane.meta.time, true))
     };
@@ -726,7 +731,11 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
         FilesState::Ready(files) => files,
     };
     if files.is_empty() && pane.oid.is_worktree() {
-        put(buf, x0, area.y + 2, end, "No changes: the working tree matches HEAD.", dim);
+        let nothing = match (merging, against) {
+            (true, Against::Merge) => "Nothing resolved yet: the files are as git merged them.",
+            _ => "No changes: the working tree matches HEAD.",
+        };
+        put(buf, x0, area.y + 2, end, nothing, dim);
         return;
     }
     let added: u32 = files.iter().filter_map(|f| f.added).sum();
@@ -1274,6 +1283,7 @@ const CHANGES_SHORTCUTS: &[(&str, &str)] = &[
     ("L", "History of the file, or of the change on screen"),
     ("z", "Wrap or cut the long lines"),
     ("R", "Refresh: read the changes again"),
+    ("m", "In a merge: what you resolved, or all changes since HEAD"),
     ("?", "Show or hide this panel"),
     ("Ctrl+C", "Quit"),
     ("", ""),

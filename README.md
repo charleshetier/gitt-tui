@@ -160,6 +160,27 @@ On a diff the panel opens narrower than the file: on **the lines of the change o
 
 A commit is read from where it stands: the history stops at the commit you are looking at. What is not committed yet starts from HEAD, and the lines followed are the ones the change replaces. The hundred most recent commits are read, in the background — following lines through a long history can take a second or two.
 
+### Opening the file in Neovim
+
+Run from a terminal of Neovim — `Snacks.terminal("gitchange")` under LazyVim, or `:terminal` — `gitlog` and `gitchange` can hand the file you are looking at to the Neovim around them.
+
+| | |
+|---|---|
+| `e` | open the file in the window you came from; the tool hides, and keeps running |
+| `E` | open the file in a new tab; the tool stays where it is |
+
+From a diff or from the whole file, the cursor lands on the change on screen — the one `n` just brought you to. From a list of files no line is aimed at, and Neovim opens the file as it usually does. The file is the one of the working tree: from a commit of `gitlog` you get what the file has become, at the line it had then, and a file that is no longer there says so instead of opening empty.
+
+After `e` the tool is hidden, not closed: the key that opened it brings it back, on the same file and at the same place. Under LazyVim that key is a toggle of Snacks, which finds a terminal again by its command and its folder:
+
+```lua
+{ "<leader>gc", function() Snacks.terminal("gitchange", { cwd = LazyVim.root.git() }) end, desc = "gitchange" },
+```
+
+What came back does not read git again by itself: `R` does, once you have edited the file.
+
+Nothing is installed in Neovim. It gives the address of its server to the programs of its terminals, in `$NVIM`, and the tool asks through it: `nvim --server "$NVIM" --remote-expr …`, so `nvim` has to be on the `PATH`. A terminal of Snacks is hidden by Snacks; any other floating terminal is hidden as a window; a terminal in a split stays in sight, and the file opens in the window beside it. Outside Neovim the two keys say so and do nothing. `gitmerge` does not have them: there `e` goes to the end of a word, in the result you edit.
+
 Press `z` to wrap the long lines instead of cutting them, in the graph and in the code of a diff; press it again to cut them. In the graph, the branches and tags of a commit also wrap onto the next rows rather than ending in a `+N`, so a commit that carries many of them shows them all.
 
 Press `b` for the branch commands: `b` `f` opens the list of branches, to pick with `Space` the ones the graph shows (`v` checks all or none, `/` searches the list, `Enter` applies); `b` `o` shows or hides the remote branches, `b` `O` shows the remote branches only; `b` `t` shows or hides the tags; `b` `p` pins the branches above the graph, or not; `b` `h` opens the branch hierarchy.
@@ -303,7 +324,7 @@ A key is a single character (`w`, `?`, `G` — the case is the one you write), o
 
 The action names are those of `gitlog` and `gitchange`:
 
-`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `resolution` `root` `copy` `select-lines` `collapse` `expand-all` `history` `next` `previous` `help`
+`quit` `up` `down` `top` `bottom` `left` `right` `head` `wrap` `branches` `search` `find` `nodes` `refresh` `resolution` `root` `copy` `select-lines` `collapse` `expand-all` `history` `edit` `edit-tab` `next` `previous` `help`
 
 and those of `gitmerge`, the keys of its editor included:
 

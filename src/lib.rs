@@ -2,7 +2,8 @@
 //!
 //! - `kit` : ce que tous les outils partagent. Le terminal et sa boucle
 //!   d'événements, le socle git, les briques de dessin, la coloration syntaxique
-//!   et son thème, l'édition modale, la recherche, les messages et le presse-papier.
+//!   et son thème, l'édition modale, la recherche, les messages et le presse-papier,
+//!   et le Neovim qui héberge l'outil quand il y en a un.
 //! - `log` : `gitlog`, le graphe des commits, et `gitchange`, ce qui n'est pas
 //!   encore commité.
 //! - `merge` : `gitmerge`, les fichiers en conflit sur trois colonnes.

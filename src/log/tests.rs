@@ -2885,3 +2885,70 @@ fn gitlog_keeps_comparing_to_head_during_a_merge() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e_opens_the_file_in_the_neovim_around() {
+    use crate::kit::nvim::{Host, Place};
+    let dir = make_repo("edit");
+    // Un retrait pur en fin de fichier, un fichier supprimé, un ajout pur.
+    std::fs::write(dir.join("a.txt"), "un\nDEUX\ntrois\n").unwrap();
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    std::fs::write(dir.join("c.txt"), "principal\nplus\nencore\n").unwrap();
+    let files_ready = |app: &App| app.pane.as_ref().is_some_and(|p| matches!(p.files, FilesState::Ready(_)));
+    let diff_done = |app: &App| app.pane.as_ref().and_then(|p| p.diff.as_ref()).is_some_and(|d| d.done);
+    let asked = |app: &App| app.nvim.asked.clone().unwrap();
+
+    let mut app = App::open(Repo::open(&dir).unwrap(), true, Tool::Changes).unwrap();
+    app.nvim = Host::recording();
+    wait(&mut app, "fichiers", files_ready);
+
+    // Depuis la liste : le fichier sélectionné, sans viser de ligne.
+    press(&mut app, "e");
+    assert_eq!(asked(&app), [(dir.join("a.txt"), 0, Place::Window)]);
+    assert_eq!(app.flash(), Some("Opened in Neovim: a.txt"));
+
+    // Depuis le diff : la modification à l'écran. La ligne retirée était la
+    // dernière : il ne reste que celle d'avant. `E` demande un onglet.
+    press(&mut app, "\n");
+    wait(&mut app, "diff", diff_done);
+    screen(&mut app, 110, 14);
+    press(&mut app, "E");
+    assert_eq!(asked(&app)[1], (dir.join("a.txt"), 3, Place::Tab));
+
+    // Un fichier supprimé n'est plus là pour être ouvert.
+    app.apply(Action::Sibling(1));
+    wait(&mut app, "diff", diff_done);
+    press(&mut app, "e");
+    assert_eq!(app.flash(), Some("Not in the working tree: b.txt"));
+    assert_eq!(asked(&app).len(), 2);
+
+    // Un ajout : sa première ligne.
+    app.apply(Action::Sibling(1));
+    wait(&mut app, "diff", diff_done);
+    screen(&mut app, 110, 14);
+    press(&mut app, "e");
+    assert_eq!(asked(&app)[2], (dir.join("c.txt"), 2, Place::Window));
+
+    // Dans le fichier entier, la même modification mène à la même ligne.
+    press(&mut app, "\n");
+    wait(&mut app, "fichier entier", |app| app.pane.as_ref().and_then(|p| p.full.as_ref()).is_some_and(|d| d.done));
+    screen(&mut app, 110, 14);
+    press(&mut app, "e");
+    assert_eq!(asked(&app)[3], (dir.join("c.txt"), 2, Place::Window));
+
+    // Hors de Neovim, la touche dit pourquoi elle ne fait rien.
+    app.nvim = Host::default();
+    press(&mut app, "e");
+    assert!(app.flash().is_some_and(|told| told.starts_with("Not inside Neovim")), "{:?}", app.flash());
+    drop(app);
+
+    // Dans le graphe de `gitlog`, aucun fichier n'est désigné.
+    let mut app = App::new(Repo::open(&dir).unwrap(), true).unwrap();
+    app.nvim = Host::recording();
+    wait(&mut app, "historique", |app| app.log_done);
+    press(&mut app, "e");
+    assert_eq!(app.flash(), Some("Select a file first: e opens it in Neovim"));
+    assert!(asked(&app).is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

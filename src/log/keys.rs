@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::Position;
 
 use crate::kit::config::config;
+use crate::kit::nvim::Place;
 use crate::kit::term::Screen;
 use crate::log::app::{Action, App, Prompt};
 use crate::log::ui;
@@ -67,6 +68,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("collapse", "c"),
     ("expand-all", "C"),
     ("history", "L"),
+    ("edit", "e"),
+    ("edit-tab", "E"),
     ("next", "n"),
     ("previous", "N"),
     ("help", "?"),
@@ -142,6 +145,8 @@ pub fn on_key(app: &App, key: KeyEvent) -> Option<Action> {
         KeyCode::Right | KeyCode::Char('l') => Action::Horizontal(4),
         KeyCode::Char('H') => Action::GotoHead,
         KeyCode::Char('L') => Action::History,
+        KeyCode::Char('e') => Action::Edit(Place::Window),
+        KeyCode::Char('E') => Action::Edit(Place::Tab),
         KeyCode::Char('z') => Action::ToggleWrap,
         KeyCode::Char('b') => Action::BranchMenu,
         KeyCode::Char('s') => Action::Search,

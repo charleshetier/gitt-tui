@@ -6,6 +6,7 @@ pub mod find;
 pub mod git;
 pub mod history;
 pub mod notice;
+pub mod nvim;
 pub mod paint;
 pub mod syntax;
 pub mod term;

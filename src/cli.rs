@@ -40,6 +40,8 @@ Keys: ↑↓ j k move · Enter open · q or Esc go back · 1 2 3 level
       Tab Shift+Tab next / previous commit (from the file list) or file (from a diff)
       s search, then c hash · m message · f file name · h hunk · +h added · -h removed
       S commit style · R refresh · ? all shortcuts
+      e inside Neovim, open the file in the window you came from, this tool
+        hidden behind · E open it in a new tab
       b then h branch hierarchy, where r roots the tree on a branch
              f pick the branches of the graph · t show or hide the tags
              o show or hide the remote branches (origin) · O remote branches only
@@ -73,6 +75,8 @@ Keys: ↑↓ j k move · Enter open · Esc go back · q go back, quit from the l
       n N next / previous change, in a diff and in the whole file
       Tab Shift+Tab next / previous file, without leaving the diff
       R read the changes again · z wrap or cut the long lines · ? all shortcuts
+      e inside Neovim, open the file in the window you came from, this tool
+        hidden behind · E open it in a new tab
       ←→ h l scroll the diff sideways · PgUp PgDn g G · Ctrl+C quit
 
 During a merge, a rebase or a cherry-pick stopped on conflicts, the list shows

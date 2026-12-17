@@ -13,6 +13,7 @@ use crate::kit::find::Needle;
 use crate::kit::git::{Incoming, auto_merge, incoming, output};
 use crate::kit::history::{self, History, Lines, Outcome};
 use crate::kit::notice::{Clipboard, Flash};
+use crate::kit::nvim::{Host, Place};
 use crate::log::diff::{DiffLine, FileEntry, LineKind, SideBySide};
 use crate::log::fold::{Folds, Keeps};
 use crate::log::git::{
@@ -192,6 +193,19 @@ impl DiffView {
             }
         }
         Some((old, new))
+    }
+
+    /// Ligne du nouveau fichier qu'on regarde, comptée de 1 : celle de la
+    /// première modification à l'écran, sinon la première ligne affichée. Un
+    /// retrait pur n'a plus de ligne à lui : c'est celle qui le suit.
+    pub fn looked_line(&self, height: usize) -> Option<usize> {
+        let new_at = |row: usize| {
+            let sides = [Side::Right, Side::Left].into_iter().filter_map(|side| self.code(row, side));
+            sides.filter(|line| line.kind != LineKind::Del).map(|line| line.new as usize).next()
+        };
+        let shown = self.top..self.len().min(self.top + height.max(1));
+        let start = shown.clone().find(|&row| self.changed(row)).unwrap_or(self.top);
+        (start..self.len()).find_map(new_at).or_else(|| (0..start).rev().find_map(new_at))
     }
 
     /// Ligne de code d'une ligne de la vue, du côté demandé : ni un en-tête de
@@ -534,6 +548,9 @@ pub enum Action {
     Quit,
     /// `L` : l'historique du fichier qu'on regarde.
     History,
+    /// `e` / `E` : ouvre le fichier qu'on regarde dans le Neovim qui héberge
+    /// l'outil — dans la fenêtre d'où l'on vient, l'outil masqué, ou dans un onglet.
+    Edit(Place),
     /// Le panneau de l'historique est ouvert : touches, molette et clics sont à lui.
     HistoryKey(KeyEvent),
     HistoryScroll(isize),
@@ -715,6 +732,8 @@ pub struct App {
     meta_cache: HashMap<usize, Meta>,
     diffs: DiffWorker,
     pub(crate) clipboard: Clipboard,
+    /// Le Neovim qui héberge l'outil : `e` et `E` y ouvrent le fichier qu'on regarde.
+    pub(crate) nvim: Host,
 }
 
 impl App {
@@ -781,6 +800,7 @@ impl App {
             land: None,
             meta_cache: HashMap::new(),
             clipboard: Clipboard::default(),
+            nvim: Host::from_env(),
         };
         if tool == Tool::Changes {
             app.open_changes();
@@ -2173,6 +2193,28 @@ impl App {
         self.history = Some(History::open(&self.repo.root, &path, sides, self.tool == Tool::Log));
     }
 
+    /// `e` / `E` : le fichier qu'on regarde s'ouvre dans le Neovim qui héberge
+    /// l'outil, sur la modification à l'écran quand un diff est ouvert. C'est
+    /// le fichier du dossier de travail : d'un commit, on ouvre ce qu'il est
+    /// devenu.
+    fn edit(&mut self, place: Place) {
+        let Some((pane, file)) = self.pane.as_ref().zip(self.focus_file()) else {
+            return self.set_flash("Select a file first: e opens it in Neovim");
+        };
+        let name = file.path.clone();
+        let view = pane.full.as_ref().or(pane.diff.as_ref());
+        let line = view.and_then(|view| view.looked_line(self.pane_height)).unwrap_or(0);
+        let path = self.repo.root.join(&name);
+        if !path.is_file() {
+            return self.set_flash(format!("Not in the working tree: {name}"));
+        }
+        let told = match self.nvim.open(&path, line, place) {
+            Ok(()) => format!("Opened in Neovim: {name}"),
+            Err(why) => why,
+        };
+        self.set_flash(told);
+    }
+
     /// `Entrée` dans l'historique : on va au commit dans le graphe, il
     /// s'ouvre, et le fichier avec lui.
     fn land_on(&mut self, oid: Oid, path: String) {
@@ -2552,6 +2594,7 @@ impl App {
             }
             Action::CopySelected => return self.copy_or_ask(),
             Action::History => return self.open_history(),
+            Action::Edit(place) => return self.edit(place),
             Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => return,
             Action::PickBranches => return self.open_picker(),
             // Cacher les branches distantes quand elles sont seules ramène aux locales.
@@ -2579,7 +2622,7 @@ impl App {
         match action {
             Action::Quit => self.should_quit = true,
             // Traitées plus haut, dans toutes les vues.
-            Action::History | Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => {}
+            Action::History | Action::Edit(_) | Action::HistoryKey(_) | Action::HistoryScroll(_) | Action::HistoryClick(..) => {}
             // Dans le graphe, `V` prend des commits ; dans un diff, des lignes.
             Action::PickLines if self.pane.is_none() && self.tool == Tool::Log => self.pick_commits(),
             Action::PickLines => self.pick_lines(),
